@@ -11,19 +11,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Calendar effects** (e.g. holidays): new `calendar_labels` parameter, an integer array laid out like `xy`
   over the data and forecast time points (0 = no effect, 1..K = a multiplicative effect). Each variable with
   a non-zero label gets its own effects (listed in the new `calendar_variables` attribute); a trailing label
-  axis of 1 gives effects to every variable, covariates included. The likelihood includes the Jacobian of
-  the adjustment, and forecasts at labelled time points are mapped back. See the class docstring.
+  axis of length 1 gives effects to every variable, covariates included. The likelihood includes the Jacobian of
+  the adjustment, and forecasts at labelled time points include the effects. See the class docstring.
   - New `calendar_pooling` parameter (`'unshared'`, `'shared'` or `'partial'`), required with
     `calendar_labels`. Effects are separate for each batch under `'unshared'` and `'partial'`; `'partial'`
     shrinks them toward a learned common effect `calendar_effect_mu` (non-centred parameterization)
   - New `calendar_effect_sd_prior_scale` and `calendar_effect_mu_prior_scale` parameters
-  - Warns when an effect's label never occurs in the data time points (or only in the forecast horizon),
+  - Warns when an effect's label never occurs at a data time point (e.g. occurs only in the forecast horizon),
     so that the effect is drawn from the prior, and when a variable with effects and power > 0 takes values
     below `-input_center`, which cannot come from a positive quantity on the original scale
 - **Input scale description**: new `input_power` and `input_center` parameters (only with
   `transform='none'`) declare that `xy` was power-transformed (power 0 = log) and centred before being
   passed to SARIX. They are used only by calendar effects, which then act as multipliers on the original
-  scale (with power 0, on the scale of `xy`)
+  scale (with power 0, as additive shifts on the scale of `xy`)
 - **Divergence count**: the number of divergent MCMC transitions is stored in the new `num_divergences` attribute
 - **Models with no autoregressive terms**: SARIX now supports `p=0` and `P=0`, where the predictive mean
   comes only from the intercept and/or Fourier terms. `theta` and `theta_sd` are not sampled in this case.

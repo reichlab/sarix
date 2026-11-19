@@ -376,19 +376,22 @@ class SARIX():
         value is stored in the `intercept_mu_prior_scale` attribute.
 
     calendar_effect_sd_prior_scale : float, default=1.0
-        Scale of the HalfCauchy prior on the standard deviation of the
-        calendar effects.
+        Scale of the HalfCauchy prior on calendar_effect_sd, one standard
+        deviation shared by all variables and labels. Under 'unshared' and
+        'shared' pooling it is the spread of the effects around 0; under
+        'partial', the spread of each batch's effects around
+        calendar_effect_mu. It is on the scale of the effects (log
+        multipliers; see Notes), so an sd of 1 means multipliers of roughly
+        exp(-1) to exp(1).
 
     calendar_effect_mu_prior_scale : float or array_like, default=1.0
         Scale of the Normal(0, calendar_effect_mu_prior_scale) prior on the
         common calendar effects. Only used when calendar_pooling='partial'.
         May be a scalar or have shape (n_x + 1,) for a separate scale per
-        variable. The effects are log multipliers on the original scale, so
-        unlike intercept_mu_prior_scale the default does not depend on the
-        data. The exception is input_power=0 with data a * log(u) - c where
-        a != 1 (for example, logged and then standardized data): the effects
-        are then a times the log multipliers, so the prior scale should be
-        chosen on the scale of xy (see Notes).
+        variable. The effects are log multipliers (see Notes), so unlike
+        intercept_mu_prior_scale the default does not depend on the data.
+        With input_power=0 the effects are shifts on the scale of xy, and
+        this prior scale should be chosen on that scale.
 
     **Forecasting and MCMC**
 
@@ -435,10 +438,12 @@ class SARIX():
     These terms are separate for each location (unpooled) and each variable.
 
     **Calendar effects:**
-    A label k > 0 for variable j at a time point is taken to multiply that
-    variable's original-scale value u by exp(eta_jk); the exception is data
-    given as a * log(u) - c with input_power=0, where a is unknown and the
-    multiplier is exp(eta_jk / a). The AR model is fitted to
+    A label k > 0 for variable j at a time point multiplies that variable's
+    original-scale value u by a factor; the effect eta_jk is the log of that
+    factor. The exception is input_power=0, where xy is a * log(u) - c with a
+    unknown: eta_jk is then an additive shift on the scale of xy, and the
+    factor is exp(eta_jk / a). With transform='log', a = 1, so the two
+    readings agree. The AR model is fitted to
     the series with these effects divided out (the likelihood includes the
     Jacobian of this adjustment), and forecasts at labelled time points are
     multiplied back. The adjustment is made on the modeled scale using the
@@ -449,8 +454,9 @@ class SARIX():
     With n_adjusted = len(calendar_variables), the samples hold 'calendar_effect'
     with shape (num_samples,) + batch_shape + (n_adjusted, K) ('unshared'
     or 'partial') or (num_samples, n_adjusted, K) ('shared'), where K is the
-    largest label. With 'partial', 'calendar_effect_mu' and
-    'calendar_effect_decentered' are stored as well.
+    largest label, and 'calendar_effect_sd' with shape (num_samples, 1).
+    With 'partial', 'calendar_effect_mu' and 'calendar_effect_decentered' are
+    stored as well.
     `predictions_modeled_scale` holds forecasts of the transformed,
     differenced series with the calendar effects removed; `predictions`
     includes them.
@@ -479,12 +485,15 @@ class SARIX():
     ...               fourier_pooling='shared', forecast_horizon=4)
 
     SARIX with a holiday effect on the target only (0 for the exogenous
-    variable), with labels shared across locations:
+    variable), for positive counts. The labels are given once for all
+    locations, and calendar_pooling='shared' gives one set of effects shared
+    across locations:
 
+    >>> counts = np.random.poisson(100, size=(10, 52, 2))
     >>> labels = np.zeros((52 + 4, 2), dtype=int)  # (T + forecast_horizon, n_x + 1)
-    >>> labels[[50, 51], 1] = 1  # holiday weeks
-    >>> model = SARIX(xy, p=2, calendar_labels=labels, calendar_pooling='shared',
-    ...               forecast_horizon=4)
+    >>> labels[[50, 51, 54], 1] = 1  # holiday weeks, one in the forecast horizon
+    >>> model = SARIX(counts, p=2, transform='log', calendar_labels=labels,
+    ...               calendar_pooling='shared', forecast_horizon=4)
     """
     def __init__(self,
                  xy,
@@ -633,8 +642,8 @@ class SARIX():
                              "passed to SARIX and can only be used with transform='none'")
         power = _per_variable(TRANSFORM_POWERS[transform] if input_power is None else input_power, 'input_power',
                               n_vars)
-        if onp.any(power < 0):
-            raise ValueError("input_power must be non-negative")
+        if not onp.all(onp.isfinite(power) & (power >= 0)):
+            raise ValueError("input_power must be finite and non-negative")
         self.scale_power = onp.broadcast_to(power, (n_vars,))
         center_shape = batch_shape + (n_vars,)
         try:
@@ -656,8 +665,6 @@ class SARIX():
 
             if not onp.issubdtype(labels.dtype, onp.integer):
                 raise ValueError("calendar_labels must be integers")
-            if labels.min() < 0:
-                raise ValueError("calendar_labels must be non-negative")
 
             n_timepoints_total = xy.shape[-2] + forecast_horizon
             if labels.ndim < 2 or labels.shape[-2] != n_timepoints_total or labels.shape[-1] not in (1, n_vars):
@@ -665,11 +672,13 @@ class SARIX():
                     f"calendar_labels must have shape (..., T + forecast_horizon, 1) or "
                     f"(..., T + forecast_horizon, n_x + 1) = (..., {n_timepoints_total}, 1) or (..., {n_timepoints_total}, {n_vars}), "
                     f"but got shape {labels.shape}")
-
             try:
                 labels = onp.broadcast_to(labels, batch_shape + (n_timepoints_total, n_vars))
             except ValueError:
                 raise ValueError(f"calendar_labels must broadcast to shape {batch_shape + (n_timepoints_total, n_vars)}")
+
+            if labels.min() < 0:
+                raise ValueError("calendar_labels must be non-negative")
 
             self.n_calendar = int(labels.max())
             if self.n_calendar == 0:
@@ -714,8 +723,9 @@ class SARIX():
             if neg.any():
                 warnings.warn(
                     f"variables {pos[neg].tolist()} have calendar effects but take values below "
-                    "-input_center, which cannot come from a positive quantity on the original scale; "
-                    "check transform, input_power and input_center, as the effects may not be multipliers")
+                    "-input_center (0 by default), which cannot come from a positive quantity on the "
+                    "original scale, so the effects may not be multipliers. If xy was transformed before "
+                    "being passed to SARIX, describe that transformation with input_power and input_center")
 
         # Calculate Fourier features BEFORE differencing
         # Design decision: Fourier terms capture seasonal patterns in levels,
@@ -940,10 +950,11 @@ class SARIX():
         they are drawn from the prior. There is one effect per variable with
         calendar effects and label 1, ..., K. An effect is uninformed if its
         label does not occur for that variable in time points 0, ..., T - 1:
-        it never occurs, or occurs only in the forecast horizon. (Every data
-        time point enters the likelihood, including the first
-        d + D * season_period + max_lag, through the differences and lags of
-        the first modeled step.) With 'unshared' pooling, each batch has its
+        it never occurs, or occurs only in the forecast horizon. (The first
+        d + D * season_period + max_lag data time points are conditioned on,
+        not scored by the likelihood, but they still inform the effects
+        through the differences and lags of the later, scored time points.)
+        With 'unshared' pooling, each batch has its
         own effects, so this is checked per batch.
         labels has shape batch_shape + (T + forecast_horizon, n_x + 1).
         """
@@ -1012,6 +1023,7 @@ class SARIX():
         dimensions broadcast. Variables without calendar effects are unchanged.
         """
         idx = self.calendar_variables
+        xy = jnp.asarray(xy, dtype=float)  # integer xy (e.g. counts) would truncate the adjusted values
         y = xy[..., idx]
         sign = 1.0 if inverse else -1.0
         lam = jnp.asarray(self._adjusted_power)
@@ -1109,7 +1121,9 @@ class SARIX():
         #     log(dz/dy) = log(1) = 0                              (lam_j == 0, where z = y - eta),
         # and the second case is covered by the same expression because lam_j = 0.
         # Only the time points the likelihood scores count: the first d + D * season_period +
-        # max_lag are conditioned on (they start the differencing and the AR lags), not modeled.
+        # max_lag are conditioned on (they start the differencing and the AR lags), not scored.
+        # They still inform eta through the lags and differences of later points, but they are
+        # not part of the density being transformed, so they add no Jacobian term.
         # Differencing itself has Jacobian 1, so it adds nothing.
         # numpyro.factor adds an arbitrary term to the model's log density (here, log |dz/dy|),
         # alongside the log-likelihood and log-prior terms from numpyro.sample sites.

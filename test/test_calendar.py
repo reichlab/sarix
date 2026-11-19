@@ -49,16 +49,20 @@ def cal(lab, n_vars=1):
         (dict(calendar_labels=labels(30, 1), calendar_pooling='shared'), r"must have shape \(\.\.\., T"),
         (dict(calendar_labels=cal(labels(30, 1), 3), calendar_pooling='shared'), r"must have shape \(\.\.\., T"),
         (dict(calendar_labels=-cal(labels(30, 1)), calendar_pooling='shared'), "non-negative"),
+        (dict(calendar_labels=np.zeros((0,), dtype=int), calendar_pooling='shared'), r"must have shape \(\.\.\., T"),
         (dict(calendar_labels=cal(labels(30, 1)).astype(float), calendar_pooling='shared'), "integers"),
         (dict(calendar_labels=np.zeros((31, 1), dtype=int), calendar_pooling='shared'), "no non-zero"),
         (dict(calendar_labels=np.zeros((3, 31, 1), dtype=int), calendar_pooling='shared'), "must broadcast"),
+        (dict(calendar_labels=np.zeros((0, 31, 1), dtype=int), calendar_pooling='shared'), "must broadcast"),
         (dict(calendar_labels=cal(labels(30, 1)), calendar_pooling='bogus'),
          "must be 'unshared', 'shared' or 'partial'"),
         (dict(calendar_effect_mu_prior_scale=np.ones(3)), r"calendar_effect_mu_prior_scale must be a scalar"),
         (dict(calendar_effect_mu_prior_scale=0.0), "calendar_effect_mu_prior_scale must be positive"),
         (dict(transform='sqrt', input_power=0.5), "only be used with transform='none'"),
         (dict(transform='log', input_center=1.0), "only be used with transform='none'"),
-        (dict(input_power=-1.0), "non-negative"),
+        (dict(input_power=-1.0), "input_power must be finite and non-negative"),
+        (dict(input_power=np.nan), "input_power must be finite and non-negative"),
+        (dict(input_power=np.inf), "input_power must be finite and non-negative"),
         (dict(input_power=np.ones(2)), r"input_power must be a scalar or have shape \(n_x \+ 1,\)"),
         (dict(input_center=np.ones(3)), "input_center must broadcast"),
         (dict(input_center=np.array([[1.0], [np.nan]]), calendar_labels=cal(labels(30, 1)),
@@ -315,6 +319,20 @@ def test_forecasts_mapped_back(d):
         zp = z[..., -1:] + np.cumsum(zp, -1)
     expect = np.exp(lam * e_fut) * (zp + c[:, None]) - c[:, None]
     np.testing.assert_allclose(m.predictions[..., 0], expect, rtol=1e-5, atol=1e-6)
+
+
+def test_integer_xy_same_as_float():
+    """Integer counts with transform='none' must not truncate the adjusted series to integers."""
+    T, h = 30, 2
+    xy = np.random.default_rng(1).poisson(100, size=(2, T, 1))
+    kwargs = dict(p=1, theta_pooling='shared', sigma_pooling='shared', calendar_labels=cal(labels(T, h)),
+                  calendar_pooling='shared', forecast_horizon=h, **FAST)
+    m_int = SARIX(xy, **kwargs)
+    m_float = SARIX(xy.astype(float), **kwargs)
+    offsets = jnp.full((T, 1), 0.3)
+    adj = m_int._calendar_adjust(jnp.asarray(m_int.xy_transformed), offsets)
+    np.testing.assert_allclose(adj, m_float._calendar_adjust(jnp.asarray(m_float.xy_transformed), offsets), rtol=1e-6)
+    np.testing.assert_allclose(m_int.predictions, m_float.predictions, rtol=1e-4)
 
 
 def test_forecasts_mapped_back_two_variables():
