@@ -10,13 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **t-distributed innovations**: new `innovation_dist` parameter (`'normal'`, the default, or `'t'`). With
   `'t'`, innovations are multivariate Student's t with `innovation_df` > 2 degrees of freedom, standardized so
-  that `sigma` remains the innovation standard deviation. The prior on `innovation_df` is Gamma(2, 1 /
-  `innovation_df_prior_scale`) (Juárez and Steel, 2010; default scale 10) truncated to values above 2, so the
-  variance is finite
+  that `sigma` remains the innovation standard deviation. `innovation_df` - 2 has a log-normal prior, so the
+  variance is finite. Its log-mean and log-sd match those of the Juárez and Steel (2010) prior,
+  Gamma(shape 2, scale `innovation_df_prior_scale`) truncated to `innovation_df` > 2 (default scale 10)
   - New `innovation_df_pooling` parameter (`'unshared'`, `'shared'` or `'partial'`), required with
-    `innovation_dist='t'`. `'partial'` shrinks each batch's log(`innovation_df` - 2) toward a learned common
-    value (non-centered), with spread given a HalfCauchy(`innovation_df_sd_prior_scale`) prior. The deprecated
-    alias `'none'` is not accepted
+    `innovation_dist='t'`. Each batch's df has the same prior under every option. `'partial'` splits the
+    variance of log(`innovation_df` - 2) into a part common to all batches and a part for each batch, with
+    the common share `innovation_df_rho` ~ Uniform(0, 1) learned (0 is `'unshared'`, 1 is `'shared'`)
   - The samples hold `innovation_df` and `innovation_df_excess` (`innovation_df` - 2). The model works with
     `innovation_df_excess`, so the likelihood stays finite when `innovation_df` is very close to 2 in float32
 - **Calendar effects** (e.g. holidays): new `calendar_labels` parameter, an integer array laid out like `xy`

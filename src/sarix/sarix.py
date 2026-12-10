@@ -162,38 +162,30 @@ def _per_variable(value, name, n_vars):
     return value
 
 
-def _all_positive(value):
-    """
-    Whether value (a scalar or array) is positive and finite everywhere. None
-    and non-numeric values give False.
-    """
-    try:
-        value = onp.asarray(value, dtype=float)
-    except (TypeError, ValueError):
-        return False
-    return bool(onp.all(onp.isfinite(value) & (value > 0)))
-
-
 def _log_df_excess_moments(df_prior_scale):
     """
-    Mean and standard deviation of log(df - 2) when df has the
-    Gamma(2, 1 / df_prior_scale) distribution truncated to df > 2, computed by
-    numerical integration over u = log(df - 2).
+    Mean and standard deviation of log(df - 2) when df has the Gamma
+    distribution with shape 2 and scale df_prior_scale, truncated to df > 2.
+
+    With theta = df_prior_scale, df - 2 has density proportional to
+    (2 + e) * exp(-e / theta), a mixture of Gamma(shape 1, scale theta) with
+    weight 2 / (2 + theta) and Gamma(shape 2, scale theta) with weight
+    w = theta / (2 + theta). Under Gamma(shape k, scale theta), log has mean
+    digamma(k) + log(theta) and variance trigamma(k), where
+    digamma(1) = -euler_gamma, digamma(2) = 1 - euler_gamma,
+    trigamma(1) = pi^2 / 6 and trigamma(2) = pi^2 / 6 - 1. The mixture
+    variance, pi^2 / 6 - w + w * (1 - w), simplifies to pi^2 / 6 - w^2.
     """
-    u = onp.linspace(-30.0, onp.log(100.0 * df_prior_scale), 200001)
-    df = 2.0 + onp.exp(u)
-    # Gamma(2, rate) density is proportional to df * exp(-rate * df); times d df / du = exp(u)
-    log_dens = onp.log(df) - df / df_prior_scale + u
-    w = onp.exp(log_dens - log_dens.max())
-    w /= w.sum()
-    mean = onp.sum(w * u)
-    return mean, onp.sqrt(onp.sum(w * (u - mean) ** 2))
+    w = df_prior_scale / (2.0 + df_prior_scale)
+    mean = onp.log(df_prior_scale) - onp.euler_gamma + w
+    return mean, onp.sqrt(onp.pi ** 2 / 6 - w ** 2)
 
 
 def _standardized_t_scale_tril(scale_tril, df_excess):
     """
-    Scale factor of a multivariate t with df = 2 + df_excess degrees of freedom
-    whose covariance is scale_tril @ scale_tril.T:
+    Lower-triangular scale matrix (scale_tril) of a multivariate t with
+    df = 2 + df_excess degrees of freedom whose covariance is
+    scale_tril @ scale_tril.T:
     scale_tril * sqrt((df - 2) / df). Taking df_excess = df - 2 rather than df
     avoids rounding df - 2 to 0 in float32 when df is close to 2.
     df_excess broadcasts against the batch shape of scale_tril.
@@ -443,29 +435,34 @@ class SARIX():
 
     innovation_df_pooling : {'unshared', 'shared', 'partial'}, required if innovation_dist='t'
         How to share the degrees of freedom of t innovations across batches.
-        - 'unshared': Separate df per batch/location, each with the prior below
-        - 'shared': Single df shared across all batches, with the prior below
-        - 'partial': Separate df per batch/location, shrunk toward a common
-          value: log(innovation_df - 2) = innovation_df_mu + innovation_df_sd *
-          innovation_df_decentered with innovation_df_decentered ~ Normal(0, 1)
-          (non-centered). innovation_df_mu has a Normal prior with the mean and
-          standard deviation of log(df - 2) under the prior below, and
-          innovation_df_sd ~ HalfCauchy(innovation_df_sd_prior_scale).
-        Required when innovation_dist='t', must be None otherwise. The deprecated
-        alias 'none' is not accepted. The samples hold innovation_df and
-        innovation_df_excess = innovation_df - 2 (used for computation, as it
-        keeps its precision when innovation_df is close to 2).
+        Each batch's df has the prior below under every option; the options
+        differ only in how the batches' df are related.
+        - 'unshared': Separate, independent df per batch/location
+        - 'shared': Single df shared across all batches
+        - 'partial': Separate df per batch/location, correlated across
+          batches. With m and s the location and scale of the prior (see
+          innovation_df_prior_scale), log(innovation_df - 2) =
+          m + s * (sqrt(innovation_df_rho) * innovation_df_common +
+          sqrt(1 - innovation_df_rho) * innovation_df_decentered), where
+          innovation_df_common (one value) and innovation_df_decentered (one
+          per batch) are Normal(0, 1). The share of the prior variance common
+          to all batches, innovation_df_rho ~ Uniform(0, 1), is learned. In
+          the prior, rho = 0 gives the structure of 'unshared' and rho = 1
+          that of 'shared'.
+        Required when innovation_dist='t', must be None otherwise. The samples
+        hold innovation_df and innovation_df_excess = innovation_df - 2 (used
+        for computation, as it keeps its precision when innovation_df is close
+        to 2).
 
     innovation_df_prior_scale : float, default=10.0
-        The prior on the degrees of freedom is Gamma(2, 1 / innovation_df_prior_scale)
-        (shape 2, scale innovation_df_prior_scale; Juarez and Steel, 2010)
-        truncated to df > 2, which keeps the innovation variance finite. With the
-        default, its median is about 17 and its mean about 20.
-
-    innovation_df_sd_prior_scale : float, default=1.0
-        Scale of the HalfCauchy prior on innovation_df_sd, the spread of
-        log(innovation_df - 2) across batches. Only used when
-        innovation_df_pooling='partial'.
+        Sets the prior on the degrees of freedom. innovation_df - 2 has a
+        log-normal prior, log(innovation_df - 2) ~ Normal(m, s), so df > 2 and
+        the innovation variance is finite. This approximates the prior of
+        Juárez and Steel (2010; see Notes), Gamma(shape 2, scale
+        innovation_df_prior_scale) truncated to df > 2: m and s are the mean
+        and standard deviation of log(df - 2) under that truncated Gamma. With
+        the default, m is about 2.56 and s about 0.97: the prior median of df
+        is about 15 and its 5% and 95% quantiles about 4.6 and 66.
 
     **Forecasting and MCMC**
 
@@ -531,6 +528,13 @@ class SARIX():
     `predictions_modeled_scale` holds forecasts of the transformed,
     differenced series with the calendar effects removed; `predictions`
     includes them.
+
+    **Prior on the degrees of freedom of t innovations:**
+    The default prior, described under innovation_df_prior_scale, is a
+    log-normal approximation to the Gamma(shape 2, scale 10) prior of
+    Juárez, M. A. and Steel, M. F. J. (2010). Model-based clustering of
+    non-Gaussian panel data based on skew-t distributions. Journal of
+    Business & Economic Statistics, 28(1), 52-66.
 
     **Day-of-year format:**
     The day_of_year parameter expects integer values 0-365 (or 1-366).
@@ -598,7 +602,6 @@ class SARIX():
                  innovation_dist='normal',
                  innovation_df_pooling=None,
                  innovation_df_prior_scale=10.0,
-                 innovation_df_sd_prior_scale=1.0,
                  # forecasting and MCMC
                  forecast_horizon=1,
                  num_warmup=1000,
@@ -657,19 +660,19 @@ class SARIX():
             # a new parameter: the deprecated 'none' alias is not accepted
             innovation_df_pooling = _validate_pooling(innovation_df_pooling, 'innovation_df_pooling',
                                                       PARTIAL_POOLING_OPTIONS, allow_none_alias=False)
-        # the prior scales are only checked when they are used; NaN, inf and None are rejected
-        if innovation_dist == 't' and not _all_positive(innovation_df_prior_scale):
-            raise ValueError("innovation_df_prior_scale must be positive and finite")
-        if innovation_df_pooling == 'partial' and not _all_positive(innovation_df_sd_prior_scale):
-            raise ValueError("innovation_df_sd_prior_scale must be positive and finite")
         self.innovation_dist = innovation_dist
         self.innovation_df_pooling = innovation_df_pooling
         self.innovation_df_prior_scale = innovation_df_prior_scale
-        self.innovation_df_sd_prior_scale = innovation_df_sd_prior_scale
-        if innovation_df_pooling == 'partial':
-            # prior on the common mean of log(df - 2): the mean and sd of log(df - 2) under the
-            # (truncated Gamma) prior used for df with 'unshared' and 'shared' pooling
-            self.innovation_df_mu_prior = _log_df_excess_moments(innovation_df_prior_scale)
+        if innovation_dist == 't':
+            # the prior scale is only checked when it is used; arrays, NaN, inf and None are rejected
+            try:
+                valid = onp.ndim(innovation_df_prior_scale) == 0 and 0 < float(innovation_df_prior_scale) < onp.inf
+            except (TypeError, ValueError):
+                valid = False
+            if not valid:
+                raise ValueError("innovation_df_prior_scale must be a positive, finite scalar")
+            # location and scale of the Normal prior on log(df - 2)
+            self.innovation_df_log_prior = _log_df_excess_moments(float(innovation_df_prior_scale))
 
         # Validate Fourier parameters
         if fourier_K > 0 and day_of_year is None:
@@ -1372,27 +1375,26 @@ class SARIX():
         innovation_df_batch_shape. Both are recorded in the samples. Working
         with df - 2 avoids rounding it to 0 in float32 when df is close to 2.
 
-        'unshared' and 'shared': df has the Gamma(2, 1 / innovation_df_prior_scale)
-        prior truncated to df > 2 (Juarez and Steel, 2010), written as a
-        positive parameter df - 2 plus the Gamma log density of df; the
-        truncation's normalizing constant does not depend on parameters.
-        'partial': log(df - 2) = mu + sd * decentered for each batch, with
-        decentered ~ Normal(0, 1) (non-centered), mu ~ Normal with the mean and
-        sd of log(df - 2) under that truncated Gamma prior, and
-        sd ~ HalfCauchy(innovation_df_sd_prior_scale).
+        Under every pooling option, each batch's log(df - 2) is Normal(m, s),
+        with (m, s) = innovation_df_log_prior.
+        'unshared' and 'shared': df - 2 is LogNormal(m, s), one per batch or
+        one in all.
+        'partial': log(df - 2) = m + s * (sqrt(rho) * common + sqrt(1 - rho) *
+        decentered), with common (one value) and decentered (one per batch)
+        Normal(0, 1) and rho ~ Uniform(0, 1). This splits the variance s^2
+        into a part common to all batches and a part for each batch, so the
+        marginal prior of each batch's df stays the same for any rho.
         """
         shape = self.innovation_df_batch_shape
+        m, s = self.innovation_df_log_prior
         if self.innovation_df_pooling == 'partial':
-            mu_loc, mu_scale = self.innovation_df_mu_prior
-            mu = numpyro.sample("innovation_df_mu", dist.Normal(mu_loc, mu_scale))
-            sd = numpyro.sample("innovation_df_sd", dist.HalfCauchy(self.innovation_df_sd_prior_scale))
+            rho = numpyro.sample("innovation_df_rho", dist.Uniform(0.0, 1.0))
+            common = numpyro.sample("innovation_df_common", dist.Normal(0.0, 1.0))
             decentered = numpyro.sample("innovation_df_decentered", dist.Normal(jnp.zeros(shape), 1.0))
-            df_excess = numpyro.deterministic("innovation_df_excess", jnp.exp(mu + sd * decentered))
+            log_excess = m + s * (jnp.sqrt(rho) * common + jnp.sqrt(1.0 - rho) * decentered)
+            df_excess = numpyro.deterministic("innovation_df_excess", jnp.exp(log_excess))
         else:
-            df_excess = numpyro.sample("innovation_df_excess",
-                                       dist.ImproperUniform(constraints.positive, shape, ()))
-            numpyro.factor("innovation_df_prior",
-                           dist.Gamma(2.0, 1.0 / self.innovation_df_prior_scale).log_prob(2.0 + df_excess).sum())
+            df_excess = numpyro.sample("innovation_df_excess", dist.LogNormal(m, s).expand(shape))
         numpyro.deterministic("innovation_df", 2.0 + df_excess)
         return df_excess
 

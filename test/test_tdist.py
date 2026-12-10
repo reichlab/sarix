@@ -8,6 +8,7 @@ import numpy as np
 import numpyro.distributions as dist
 import pytest
 from numpyro import handlers
+from numpyro.infer import Predictive
 
 from sarix.sarix import SARIX, _log_df_excess_moments
 
@@ -29,13 +30,16 @@ def ar1_data(B=2, T=60, phi=0.7, sd=0.1, seed=0):
         (dict(innovation_dist='t'), "innovation_df_pooling must be specified"),
         (dict(innovation_df_pooling='shared'), "innovation_df_pooling should not be specified"),
         (dict(innovation_dist='t', innovation_df_pooling='bogus'), "must be 'unshared', 'shared' or 'partial'"),
-        (dict(innovation_dist='t', innovation_df_pooling='shared', innovation_df_prior_scale=0.0), "must be positive"),
+        (dict(innovation_dist='t', innovation_df_pooling='shared', innovation_df_prior_scale=0.0),
+         "innovation_df_prior_scale must be a positive, finite scalar"),
         (dict(innovation_dist='t', innovation_df_pooling='shared', innovation_df_prior_scale=float('nan')),
-         "innovation_df_prior_scale must be positive and finite"),
+         "innovation_df_prior_scale must be a positive, finite scalar"),
         (dict(innovation_dist='t', innovation_df_pooling='shared', innovation_df_prior_scale=None),
-         "innovation_df_prior_scale must be positive and finite"),
-        (dict(innovation_dist='t', innovation_df_pooling='partial', innovation_df_sd_prior_scale=float('inf')),
-         "innovation_df_sd_prior_scale must be positive and finite"),
+         "innovation_df_prior_scale must be a positive, finite scalar"),
+        (dict(innovation_dist='t', innovation_df_pooling='shared', innovation_df_prior_scale=[10.0]),
+         "innovation_df_prior_scale must be a positive, finite scalar"),
+        (dict(innovation_dist='t', innovation_df_pooling='unshared', innovation_df_prior_scale=np.array([1., 10.])),
+         "innovation_df_prior_scale must be a positive, finite scalar"),
     ],
 )
 def test_validation(kwargs, match):
@@ -43,15 +47,9 @@ def test_validation(kwargs, match):
         SARIX(ar1_data(T=30), p=1, **FAST, **kwargs)
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        dict(innovation_df_prior_scale=None, innovation_df_sd_prior_scale=None),  # normal innovations: unused
-        dict(innovation_dist='t', innovation_df_pooling='shared', innovation_df_sd_prior_scale=float('nan')),
-    ],
-)
-def test_unused_prior_scales_are_not_validated(kwargs):
-    SARIX(ar1_data(T=30), p=1, **FAST, **kwargs)
+def test_unused_prior_scale_is_not_validated():
+    """With normal innovations, innovation_df_prior_scale is unused."""
+    SARIX(ar1_data(T=30), p=1, innovation_df_prior_scale=None, **FAST)
 
 
 @pytest.mark.parametrize(
@@ -89,9 +87,25 @@ def test_likelihood_is_standardized_student_t(pooling):
     expected = dist.StudentT(df_b, 0.0, sigma * jnp.sqrt((df_b - 2) / df_b)).log_prob(innov).sum()
     np.testing.assert_allclose(actual, expected, rtol=1e-5)
 
-    # prior on df: Gamma(2, 1 / innovation_df_prior_scale) density (truncation constant omitted)
-    np.testing.assert_allclose(tr["innovation_df_prior"]["fn"].log_prob(tr["innovation_df_prior"]["value"]).sum(),
-                               dist.Gamma(2.0, 0.1).log_prob(df).sum(), rtol=1e-6)
+    # prior on df: log(df - 2) ~ Normal(m, s)
+    loc, scale = _log_df_excess_moments(10.0)
+    site = tr["innovation_df_excess"]
+    np.testing.assert_allclose(site["fn"].log_prob(site["value"]).sum(),
+                               dist.LogNormal(loc, scale).log_prob(df - 2).sum(), rtol=1e-5)
+
+
+@pytest.mark.parametrize("pooling", ["unshared", "shared", "partial"])
+def test_prior_predictive_has_same_df_marginal(pooling):
+    """Predictive samples the prior, and each batch's log(df - 2) is Normal(m, s) under every pooling option."""
+    m = SARIX(ar1_data(B=2, T=30), p=1, theta_pooling='shared', innovation_dist='t',
+              innovation_df_pooling=pooling, **FAST)
+    n = 20000
+    samples = Predictive(m.model, num_samples=n)(jax.random.PRNGKey(0), m.xy)
+    assert samples["innovation_df"].shape == (n,) + m.innovation_df_batch_shape
+    log_excess = np.log(samples["innovation_df_excess"])
+    loc, scale = m.innovation_df_log_prior
+    np.testing.assert_allclose(log_excess.mean(axis=0), loc, atol=0.05)
+    np.testing.assert_allclose(log_excess.std(axis=0), scale, rtol=0.03)
 
 
 @pytest.mark.parametrize("pooling", ["unshared", "partial"])
@@ -102,7 +116,10 @@ def test_likelihood_finite_when_df_rounds_to_2(pooling):
     excess = jnp.full((2,), jnp.exp(-20.0))
     values = {"theta_sd": jnp.ones(1), "theta": jnp.array([0.6]), "sigma": jnp.full((2, 1), 0.1)}
     if pooling == 'partial':
-        values.update(innovation_df_mu=-20.0, innovation_df_sd=0.5, innovation_df_decentered=jnp.zeros(2))
+        # rho = 1: log(df - 2) = m + s * common = -20
+        loc, scale = m.innovation_df_log_prior
+        values.update(innovation_df_rho=1.0, innovation_df_common=(-20.0 - loc) / scale,
+                      innovation_df_decentered=jnp.zeros(2))
     else:
         values["innovation_df_excess"] = excess
     tr = _trace(m, values)
@@ -112,27 +129,29 @@ def test_likelihood_finite_when_df_rounds_to_2(pooling):
     assert np.isfinite(site["fn"].log_prob(site["value"]).sum())
 
 
-def test_partial_pooling_df():
+@pytest.mark.parametrize("rho", [0.0, 0.36, 1.0])
+def test_partial_pooling_df(rho):
+    """log(df - 2) = m + s * (sqrt(rho) * common + sqrt(1 - rho) * decentered); rho = 1 gives a common df."""
     m = SARIX(ar1_data(B=3, T=30), p=1, theta_pooling='shared', innovation_dist='t',
               innovation_df_pooling='partial', **FAST)
-    mu_loc, mu_scale = m.innovation_df_mu_prior
-    tr = _trace(m, {"innovation_df_mu": 1.0, "innovation_df_sd": 0.5,
-                    "innovation_df_decentered": jnp.array([-1.0, 0.0, 2.0])})
-    np.testing.assert_allclose(tr["innovation_df"]["value"], 2.0 + np.exp(1.0 + 0.5 * np.array([-1.0, 0.0, 2.0])),
-                               rtol=1e-6)
-    np.testing.assert_allclose(tr["innovation_df_excess"]["value"], np.exp(1.0 + 0.5 * np.array([-1.0, 0.0, 2.0])),
-                               rtol=1e-6)
-    assert tr["innovation_df_mu"]["fn"].loc == mu_loc and tr["innovation_df_mu"]["fn"].scale == mu_scale
+    loc, scale = m.innovation_df_log_prior
+    decentered = np.array([-1.0, 0.0, 2.0])
+    tr = _trace(m, {"innovation_df_rho": rho, "innovation_df_common": 0.5,
+                    "innovation_df_decentered": jnp.array(decentered)})
+    excess = np.exp(loc + scale * (np.sqrt(rho) * 0.5 + np.sqrt(1 - rho) * decentered))
+    np.testing.assert_allclose(tr["innovation_df_excess"]["value"], excess, rtol=1e-5)
+    np.testing.assert_allclose(tr["innovation_df"]["value"], 2.0 + excess, rtol=1e-6)
     assert m.samples["innovation_df"].shape == (FAST["num_samples"], 3)
     assert (m.samples["innovation_df"] > 2).all()
 
 
-def test_log_df_excess_moments():
+@pytest.mark.parametrize("prior_scale", [1.0, 10.0, 100.0])
+def test_log_df_excess_moments(prior_scale):
     """Moments of log(df - 2) under the truncated Gamma prior match Monte Carlo."""
     rng = np.random.default_rng(0)
-    df = rng.gamma(2.0, 10.0, 2_000_000)
+    df = rng.gamma(2.0, prior_scale, 2_000_000)
     u = np.log(df[df > 2] - 2)
-    np.testing.assert_allclose(_log_df_excess_moments(10.0), (u.mean(), u.std()), atol=0.005)
+    np.testing.assert_allclose(_log_df_excess_moments(prior_scale), (u.mean(), u.std()), atol=0.005)
 
 
 @pytest.mark.parametrize("pooling", ["unshared", "shared", "partial"])
