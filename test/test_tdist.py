@@ -10,7 +10,7 @@ import pytest
 from numpyro import handlers
 from numpyro.infer import Predictive
 
-from sarix.sarix import SARIX, _log_df_excess_moments
+from sarix.sarix import SARIX, _log_df_excess_moments, _standardized_t_scale_tril
 
 FAST = dict(num_warmup=20, num_samples=20, num_chains=1)
 
@@ -143,6 +143,20 @@ def test_partial_pooling_df(rho):
     np.testing.assert_allclose(tr["innovation_df"]["value"], 2.0 + excess, rtol=1e-6)
     assert m.samples["innovation_df"].shape == (FAST["num_samples"], 3)
     assert (m.samples["innovation_df"] > 2).all()
+
+
+def test_standardized_t_scale_tril_gives_intended_covariance():
+    """Draws from the multivariate t with the standardized scale_tril have covariance scale_tril @ scale_tril.T,
+    for each batch's df. df is kept above 4 so the sample covariance has finite variance."""
+    scale_tril = jnp.array([[1.0, 0.0, 0.0], [0.5, 2.0, 0.0], [-0.3, 0.4, 0.5]])
+    scale_tril = jnp.stack([scale_tril, 0.1 * scale_tril])
+    df_excess = jnp.array([4.0, 28.0])
+    d = dist.MultivariateStudentT(2.0 + df_excess, jnp.zeros(3), _standardized_t_scale_tril(scale_tril, df_excess))
+    x = np.asarray(d.sample(jax.random.PRNGKey(0), (500_000,)), dtype=np.float64)
+    for b in range(2):
+        expected = np.asarray(scale_tril[b] @ scale_tril[b].T)
+        np.testing.assert_allclose(np.cov(x[:, b, :], rowvar=False), expected,
+                                   atol=0.03 * np.abs(expected).max())
 
 
 @pytest.mark.parametrize("prior_scale", [1.0, 10.0, 100.0])
