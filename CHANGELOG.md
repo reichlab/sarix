@@ -22,32 +22,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     variable about `sigma_level_center`, on the modeled scale), `sigma_level_sd_prior_scale` (default 1.0) for their spread with `'partial'`,
     and `sigma_level_offset_prior_scale` (default 2.0) for the offset.
 - **t-distributed innovations**: new `innovation_dist` parameter (`'normal'`, the default, or `'t'`). With
-  `'t'`, innovations are multivariate Student's t with `innovation_df` > 2 degrees of freedom, standardized so
-  that `sigma` remains the innovation standard deviation. The prior on `innovation_df` is Gamma(2, 1 /
-  `innovation_df_prior_scale`) (Juárez and Steel, 2010; default scale 10) truncated to values above 2, so the
-  variance is finite
+  `'t'`, innovations are Student's t with `innovation_df` > 2 degrees of freedom, standardized so that `sigma`
+  remains the innovation standard deviation. Innovations are independent across variables; each batch's
+  `innovation_df` is shared by all its variables. `innovation_df` - 2 has a log-normal prior, so the
+  variance is finite. Its log-mean and log-sd match those of the Juárez and Steel (2010) prior,
+  Gamma(shape 2, scale `innovation_df_prior_scale`) truncated to `innovation_df` > 2 (default scale 10)
   - New `innovation_df_pooling` parameter (`'unshared'`, `'shared'` or `'partial'`), required with
-    `innovation_dist='t'`. `'partial'` shrinks each batch's log(`innovation_df` - 2) toward a learned common
-    value (non-centered), with spread given a HalfCauchy(`innovation_df_sd_prior_scale`) prior. The deprecated
-    alias `'none'` is not accepted
+    `innovation_dist='t'`. Each batch's df has the same prior under every option. `'partial'` splits the
+    variance of log(`innovation_df` - 2) into a part common to all batches and a part for each batch, with
+    the common share `innovation_df_rho` ~ Uniform(0, 1) learned (0 is `'unshared'`, 1 is `'shared'`)
   - The samples hold `innovation_df` and `innovation_df_excess` (`innovation_df` - 2). The model works with
     `innovation_df_excess`, so the likelihood stays finite when `innovation_df` is very close to 2 in float32
 - **Calendar effects** (e.g. holidays): new `calendar_labels` parameter, an integer array laid out like `xy`
   over the data and forecast time points (0 = no effect, 1..K = a multiplicative effect). Each variable with
   a non-zero label gets its own effects (listed in the new `calendar_variables` attribute); a trailing label
-  axis of 1 gives effects to every variable, covariates included. The likelihood includes the Jacobian of
-  the adjustment, and forecasts at labelled time points are mapped back. See the class docstring.
+  axis of length 1 gives effects to every variable, covariates included. The likelihood includes the Jacobian of
+  the adjustment, and forecasts at labelled time points include the effects. See the class docstring.
   - New `calendar_pooling` parameter (`'unshared'`, `'shared'` or `'partial'`), required with
     `calendar_labels`. Effects are separate for each batch under `'unshared'` and `'partial'`; `'partial'`
     shrinks them toward a learned common effect `calendar_effect_mu` (non-centered parameterization)
   - New `calendar_effect_sd_prior_scale` and `calendar_effect_mu_prior_scale` parameters
-  - Warns when an effect's label never occurs in the data time points (or only in the forecast horizon),
+  - Warns when an effect's label never occurs at a data time point (e.g. occurs only in the forecast horizon),
     so that the effect is drawn from the prior, and when a variable with effects and power > 0 takes values
     below `-input_center`, which cannot come from a positive quantity on the original scale
 - **Input scale description**: new `input_power` and `input_center` parameters (only with
   `transform='none'`) declare that `xy` was power-transformed (power 0 = log) and centered before being
   passed to SARIX. They are used only by calendar effects, which then act as multipliers on the original
-  scale (with power 0, on the scale of `xy`)
+  scale (with power 0, as additive shifts on the scale of `xy`)
 - **Divergence count**: the number of divergent MCMC transitions is stored in the new `num_divergences` attribute
 - **Models with no autoregressive terms**: SARIX now supports `p=0` and `P=0`, where the predictive mean
   comes only from the intercept and/or Fourier terms. `theta` and `theta_sd` are not sampled in this case.

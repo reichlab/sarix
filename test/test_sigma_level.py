@@ -183,6 +183,27 @@ def test_likelihood_uses_level_dependent_sd(pooling, innovation_dist):
     np.testing.assert_allclose(_step_log_prob(tr), expected, rtol=1e-5)
 
 
+def test_t_scale_is_per_variable_with_covariate():
+    """With two variables, each innovation is a univariate t whose scale uses its own variable's level."""
+    B, T = 3, 30
+    xy = np.concatenate([ar1_data(B=B, T=T, seed=0), ar1_data(B=B, T=T, seed=1) - 2.0], axis=-1)
+    m = SARIX(xy, p=1, theta_pooling='shared', sigma_pooling='shared', sigma_level=True,
+              sigma_level_pooling='shared', innovation_dist='t', innovation_df_pooling='unshared', **FAST)
+    sigma, coef, df = jnp.array([0.1, 0.4]), jnp.array([1.5, -0.5]), jnp.array([3.0, 5.0, 8.0])
+    tr = _trace(m, {"sigma": sigma, "sigma_level_coef": coef, "innovation_df_excess": df - 2,
+                    "sigma_level_offset": jnp.full(2, OFFSET)})
+
+    fn = tr["step_innovations"]["fn"]
+    assert fn.event_shape == (2,)
+    base = fn.base_dist
+    assert isinstance(base, dist.StudentT)
+    x = xy[:, :-1, :] - xy.mean(axis=1, keepdims=True)
+    expected = sigma * _factor(np.asarray(coef), x) * np.sqrt((df - 2) / df)[:, None, None]
+    np.testing.assert_allclose(base.scale, expected, rtol=1e-5)
+    np.testing.assert_allclose(jnp.broadcast_to(base.df, expected.shape),
+                               np.broadcast_to(df[:, None, None], expected.shape))
+
+
 def test_level_uses_calendar_adjusted_series():
     """With calendar effects, the level is the series with the effects divided out."""
     B, T, h = 2, 30, 2

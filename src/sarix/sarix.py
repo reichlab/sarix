@@ -194,30 +194,39 @@ def _non_finite_paths(pred):
 
 def _log_df_excess_moments(df_prior_scale):
     """
-    Mean and standard deviation of log(df - 2) when df has the
-    Gamma(2, 1 / df_prior_scale) distribution truncated to df > 2, computed by
-    numerical integration over u = log(df - 2).
+    Mean and standard deviation of log(df - 2) when df has the Gamma
+    distribution with shape 2 and scale df_prior_scale, truncated to df > 2.
+
+    With theta = df_prior_scale, df - 2 has density proportional to
+    (2 + e) * exp(-e / theta), a mixture of Gamma(shape 1, scale theta) with
+    weight 2 / (2 + theta) and Gamma(shape 2, scale theta) with weight
+    w = theta / (2 + theta). Under Gamma(shape k, scale theta), log has mean
+    digamma(k) + log(theta) and variance trigamma(k), where
+    digamma(1) = -euler_gamma, digamma(2) = 1 - euler_gamma,
+    trigamma(1) = pi^2 / 6 and trigamma(2) = pi^2 / 6 - 1. The mixture
+    variance, pi^2 / 6 - w + w * (1 - w), simplifies to pi^2 / 6 - w^2.
     """
-    u = onp.linspace(-30.0, onp.log(100.0 * df_prior_scale), 200001)
-    df = 2.0 + onp.exp(u)
-    # Gamma(2, rate) density is proportional to df * exp(-rate * df); times d df / du = exp(u)
-    log_dens = onp.log(df) - df / df_prior_scale + u
-    w = onp.exp(log_dens - log_dens.max())
-    w /= w.sum()
-    mean = onp.sum(w * u)
-    return mean, onp.sqrt(onp.sum(w * (u - mean) ** 2))
+    w = df_prior_scale / (2.0 + df_prior_scale)
+    mean = onp.log(df_prior_scale) - onp.euler_gamma + w
+    return mean, onp.sqrt(onp.pi ** 2 / 6 - w ** 2)
 
 
-def _standardized_t_scale_tril(scale_tril, df_excess):
+def _standardized_t_scale(sigma, df_excess):
     """
-    Scale factor of a multivariate t with df = 2 + df_excess degrees of freedom
-    whose covariance is scale_tril @ scale_tril.T:
-    scale_tril * sqrt((df - 2) / df). Taking df_excess = df - 2 rather than df
-    avoids rounding df - 2 to 0 in float32 when df is close to 2.
-    df_excess broadcasts against the batch shape of scale_tril.
+    Scale of a Student's t with df = 2 + df_excess degrees of freedom whose
+    standard deviation is sigma: sigma * sqrt((df - 2) / df). Taking
+    df_excess = df - 2 rather than df avoids rounding df - 2 to 0 in float32
+    when df is close to 2.
+
+    sigma has shape batch_shape + (n,), one standard deviation per variable.
+    df_excess has a shape that broadcasts against batch_shape, e.g.
+    batch_shape itself or () for a single df: each batch's df is shared by
+    its n variables. The return value has the shape of sigma. The factor has
+    the shape of df_excess, so a trailing axis is added to it to scale all n
+    variables in a batch by that batch's factor.
     """
     factor = jnp.sqrt(df_excess / (2.0 + df_excess))
-    return scale_tril * factor[..., None, None]
+    return sigma * factor[..., None]
 
 
 def _format_options(options):
@@ -316,14 +325,15 @@ class SARIX():
         - 'fourthrt': Fourth root transformation
         - 'log': Natural log transformation
 
-    input_power : float, optional
+    input_power : float or array-like, optional
         Only with transform='none'. Declares that xy was already transformed
         before being passed to SARIX, so that each variable is
         `a * u**input_power - input_center` for some positive quantity `u` on the
         original scale and some `a > 0`. `input_power=0` means `a * log(u) -
         input_center`. A scalar, or shape (n_x + 1,) for one power per
-        variable. Default 1 (xy is on the original scale). Calendar effects
-        multiply u, so they need to know this scale. Used only for calendar
+        variable. Default 1 (xy is on the original scale); with calendar
+        effects, leaving it out gives a warning. Calendar effects multiply u,
+        so they need to know this scale. Used only for calendar
         effects: xy is modeled as given, and predictions are returned on its
         scale. For example, for xy = sqrt(u) - m, pass input_power=0.5 and
         input_center=m.
@@ -407,6 +417,7 @@ class SARIX():
           batch levels are tightly clustered (so intercept_sd is near 0) and
           the model has autoregressive terms; check the divergence count
           reported by MCMC and consider more warmup iterations if it is high.
+          Needs more than one batch.
         Required when include_intercept is True, must be None otherwise.
 
     calendar_pooling : {'unshared', 'shared', 'partial'}, required if calendar_labels given
@@ -423,6 +434,7 @@ class SARIX():
           calendar_effect_decentered ~ Normal(0, 1), which reduces divergent
           transitions when the effects are tightly clustered
           (calendar_effect_sd near 0); check `num_divergences` after fitting.
+          Needs more than one batch.
         Required when calendar_labels is given, must be None otherwise.
 
     sigma_level_pooling : {'unshared', 'shared', 'partial'}, required if sigma_level
@@ -474,19 +486,26 @@ class SARIX():
         value is stored in the `intercept_mu_prior_scale` attribute.
 
     calendar_effect_sd_prior_scale : float, default=1.0
-        Scale of the HalfCauchy prior on the standard deviation of the
-        calendar effects.
+        Scale of the HalfCauchy prior on calendar_effect_sd, one standard
+        deviation shared by all variables and labels. Under 'unshared' and
+        'shared' pooling it is the spread of the effects around 0; under
+        'partial', the spread of each batch's effects around
+        calendar_effect_mu. It is on the scale of the effects (log
+        multipliers; see Notes), so an sd of 1 means multipliers of roughly
+        exp(-1) to exp(1). Because the sd is shared, the effects of all
+        variables with calendar effects should be on comparable scales. Log
+        multipliers (power > 0) are. With input_power=0 the effects are shifts
+        on each variable's own xy scale, so such a variable shares the sd
+        with variables whose effects are in different units.
 
     calendar_effect_mu_prior_scale : float or array_like, default=1.0
         Scale of the Normal(0, calendar_effect_mu_prior_scale) prior on the
         common calendar effects. Only used when calendar_pooling='partial'.
         May be a scalar or have shape (n_x + 1,) for a separate scale per
-        variable. The effects are log multipliers on the original scale, so
-        unlike intercept_mu_prior_scale the default does not depend on the
-        data. The exception is input_power=0 with data a * log(u) - c where
-        a != 1 (for example, logged and then standardized data): the effects
-        are then a times the log multipliers, so the prior scale should be
-        chosen on the scale of xy (see Notes).
+        variable. The effects are log multipliers (see Notes), so unlike
+        intercept_mu_prior_scale the default does not depend on the data.
+        With input_power=0 the effects are shifts on the scale of xy, and
+        this prior scale should be chosen on that scale.
 
     sigma_level_prior_scale : float or array_like, optional
         Scale of the Normal(0, sigma_level_prior_scale) prior on
@@ -523,38 +542,53 @@ class SARIX():
     **Innovation distribution**
 
     innovation_dist : {'normal', 't'}, default='normal'
-        Distribution of the innovations.
-        - 'normal': multivariate normal with standard deviations sigma.
-        - 't': multivariate Student's t with innovation_df > 2 degrees of
-          freedom, standardized so that sigma is still the standard deviation:
-          its scale is sigma * sqrt((innovation_df - 2) / innovation_df). The
-          tails are heavier than the normal's, with the same variance.
+        Distribution of the innovations. Innovations are independent across
+        the variables in xy (the target and any covariates).
+        - 'normal': normal with standard deviation sigma.
+        - 't': Student's t with innovation_df > 2 degrees of freedom,
+          standardized so that sigma is still the standard deviation: its
+          scale is sigma * sqrt((innovation_df - 2) / innovation_df). The
+          tails are heavier than the normal's, with the same variance. Each
+          batch's innovation_df is shared by all its variables, but each
+          variable has its own draws, so a large shock to one variable does
+          not make large shocks to the others more likely.
 
     innovation_df_pooling : {'unshared', 'shared', 'partial'}, required if innovation_dist='t'
         How to share the degrees of freedom of t innovations across batches.
-        - 'unshared': Separate df per batch/location, each with the prior below
-        - 'shared': Single df shared across all batches, with the prior below
-        - 'partial': Separate df per batch/location, shrunk toward a common
-          value: log(innovation_df - 2) = innovation_df_mu + innovation_df_sd *
-          innovation_df_decentered with innovation_df_decentered ~ Normal(0, 1)
-          (non-centered). innovation_df_mu has a Normal prior with the mean and
-          standard deviation of log(df - 2) under the prior below, and
-          innovation_df_sd ~ HalfCauchy(innovation_df_sd_prior_scale).
-        Required when innovation_dist='t', must be None otherwise. The deprecated
-        alias 'none' is not accepted. The samples hold innovation_df and
-        innovation_df_excess = innovation_df - 2 (used for computation, as it
-        keeps its precision when innovation_df is close to 2).
+        Each batch's df has the prior described under `innovation_df_prior_scale`
+        for every option; the options differ only in how the batches' df are related.
+        - 'unshared': Separate, independent df per batch/location
+        - 'shared': Single df shared across all batches
+        - 'partial': Separate df per batch/location, correlated across
+          batches. Using m and s to denote the location and scale of the prior
+          (see innovation_df_prior_scale), log(innovation_df - 2) =
+          m + s * (sqrt(innovation_df_rho) * innovation_df_common +
+          sqrt(1 - innovation_df_rho) * innovation_df_decentered), where
+          innovation_df_common (one value) and innovation_df_decentered (one
+          per batch) are Normal(0, 1). The share of the prior variance common
+          to all batches, innovation_df_rho ~ Uniform(0, 1), is learned. In
+          the prior, rho = 0 gives the structure of 'unshared' and rho = 1
+          that of 'shared'. Needs more than one batch.
+        Required when innovation_dist='t', must be None otherwise. The samples
+        hold innovation_df and innovation_df_excess = innovation_df - 2 (used
+        for computation, as it keeps its precision when innovation_df is close
+        to 2).
 
     innovation_df_prior_scale : float, default=10.0
-        The prior on the degrees of freedom is Gamma(2, 1 / innovation_df_prior_scale)
-        (shape 2, scale innovation_df_prior_scale; Juarez and Steel, 2010)
-        truncated to df > 2, which keeps the innovation variance finite. With the
-        default, its median is about 17 and its mean about 20.
-
-    innovation_df_sd_prior_scale : float, default=1.0
-        Scale of the HalfCauchy prior on innovation_df_sd, the spread of
-        log(innovation_df - 2) across batches. Only used when
-        innovation_df_pooling='partial'.
+        Sets the prior on the degrees of freedom. innovation_df - 2 has a
+        log-normal prior, log(innovation_df - 2) ~ Normal(m, s), so df > 2 and
+        the innovation variance is finite. The parameters m and s are chosen to
+        approximate the prior of Juárez and Steel (2010; see Notes),
+        Gamma(shape 2, scale innovation_df_prior_scale) truncated to df > 2.
+        That is, m and s are the mean and standard deviation of log(df - 2)
+        under that truncated Gamma. `innovation_df_prior_scale` is the Gamma's
+        scale. It mainly moves m. With the default, m is
+        about 2.56 and s about 0.97. The prior median of df is about 15 and
+        its 5% and 95% quantiles about 4.6 and 66. Only these two moments are
+        matched, so the tails differ from the truncated Gamma's: with the
+        default, P(df < 3) is about 0.004 rather than 0.02, and P(df > 100)
+        about 0.02 rather than 0.0005. This prior puts less mass on very
+        heavy tails and more on near-normal ones.
 
     **Forecasting and MCMC**
 
@@ -606,10 +640,12 @@ class SARIX():
     These terms are separate for each location (unpooled) and each variable.
 
     **Calendar effects:**
-    A label k > 0 for variable j at a time point is taken to multiply that
-    variable's original-scale value u by exp(eta_jk); the exception is data
-    given as a * log(u) - c with input_power=0, where a is unknown and the
-    multiplier is exp(eta_jk / a). The AR model is fitted to
+    A label k > 0 for variable j at a time point multiplies that variable's
+    original-scale value u by a factor; the effect eta_jk is the log of that
+    factor. The exception is input_power=0, where xy is a * log(u) - c with a
+    unknown: eta_jk is then an additive shift on the scale of xy, and the
+    factor is exp(eta_jk / a). With transform='log', a = 1, so the two
+    readings agree. The AR model is fitted to
     the series with these effects divided out (the likelihood includes the
     Jacobian of this adjustment), and forecasts at labelled time points are
     multiplied back. The adjustment is made on the modeled scale using the
@@ -620,8 +656,9 @@ class SARIX():
     With n_adjusted = len(calendar_variables), the samples hold 'calendar_effect'
     with shape (num_samples,) + batch_shape + (n_adjusted, K) ('unshared'
     or 'partial') or (num_samples, n_adjusted, K) ('shared'), where K is the
-    largest label. With 'partial', 'calendar_effect_mu' and
-    'calendar_effect_decentered' are stored as well.
+    largest label, and 'calendar_effect_sd' with shape (num_samples, 1).
+    With 'partial', 'calendar_effect_mu' and 'calendar_effect_decentered' are
+    stored as well.
     `predictions_modeled_scale` holds forecasts of the transformed,
     differenced series with the calendar effects removed; `predictions`
     includes them.
@@ -675,6 +712,13 @@ class SARIX():
     'sigma_level_sd' = s * sigma_level_sd_z, with shape (num_samples, n_x + 1),
     in the units of the coefficients.
 
+    **Prior on the degrees of freedom of t innovations:**
+    The default prior, described under innovation_df_prior_scale, is a
+    log-normal approximation to the Gamma(shape 2, scale 10) prior of
+    Juárez, M. A. and Steel, M. F. J. (2010). Model-based clustering of
+    non-Gaussian panel data based on skew-t distributions. Journal of
+    Business & Economic Statistics, 28(1), 52-66.
+
     **Day-of-year format:**
     The day_of_year parameter expects integer values 0-365 (or 1-366).
     For weekly data, extract this from your dates using:
@@ -699,12 +743,15 @@ class SARIX():
     ...               fourier_pooling='shared', forecast_horizon=4)
 
     SARIX with a holiday effect on the target only (0 for the exogenous
-    variable), with labels shared across locations:
+    variable), for positive counts. The labels are given once for all
+    locations, and calendar_pooling='shared' gives one set of effects shared
+    across locations:
 
+    >>> counts = np.random.poisson(100, size=(10, 52, 2))
     >>> labels = np.zeros((52 + 4, 2), dtype=int)  # (T + forecast_horizon, n_x + 1)
-    >>> labels[[50, 51], 1] = 1  # holiday weeks
-    >>> model = SARIX(xy, p=2, calendar_labels=labels, calendar_pooling='shared',
-    ...               forecast_horizon=4)
+    >>> labels[[50, 51, 54], 1] = 1  # holiday weeks, one in the forecast horizon
+    >>> model = SARIX(counts, p=2, transform='log', calendar_labels=labels,
+    ...               calendar_pooling='shared', forecast_horizon=4)
     """
     def __init__(self,
                  xy,
@@ -746,7 +793,6 @@ class SARIX():
                  innovation_dist='normal',
                  innovation_df_pooling=None,
                  innovation_df_prior_scale=10.0,
-                 innovation_df_sd_prior_scale=1.0,
                  # forecasting and MCMC
                  forecast_horizon=1,
                  num_warmup=1000,
@@ -805,19 +851,19 @@ class SARIX():
             # a new parameter: the deprecated 'none' alias is not accepted
             innovation_df_pooling = _validate_pooling(innovation_df_pooling, 'innovation_df_pooling',
                                                       PARTIAL_POOLING_OPTIONS, allow_none_alias=False)
-        # the prior scales are only checked when they are used; NaN, inf and None are rejected
-        if innovation_dist == 't' and not _all_positive(innovation_df_prior_scale):
-            raise ValueError("innovation_df_prior_scale must be positive and finite")
-        if innovation_df_pooling == 'partial' and not _all_positive(innovation_df_sd_prior_scale):
-            raise ValueError("innovation_df_sd_prior_scale must be positive and finite")
         self.innovation_dist = innovation_dist
         self.innovation_df_pooling = innovation_df_pooling
         self.innovation_df_prior_scale = innovation_df_prior_scale
-        self.innovation_df_sd_prior_scale = innovation_df_sd_prior_scale
-        if innovation_df_pooling == 'partial':
-            # prior on the common mean of log(df - 2): the mean and sd of log(df - 2) under the
-            # (truncated Gamma) prior used for df with 'unshared' and 'shared' pooling
-            self.innovation_df_mu_prior = _log_df_excess_moments(innovation_df_prior_scale)
+        if innovation_dist == 't':
+            # the prior scale is only checked when it is used; arrays, NaN, inf and None are rejected
+            try:
+                valid = onp.ndim(innovation_df_prior_scale) == 0 and 0 < float(innovation_df_prior_scale) < onp.inf
+            except (TypeError, ValueError):
+                valid = False
+            if not valid:
+                raise ValueError("innovation_df_prior_scale must be a positive, finite scalar")
+            # location and scale of the Normal prior on log(df - 2)
+            self.innovation_df_log_prior = _log_df_excess_moments(float(innovation_df_prior_scale))
 
         # Validate level-dependent innovation scale parameters
         if sigma_level and sigma_level_pooling is None:
@@ -871,6 +917,13 @@ class SARIX():
         # xy has shape batch_shape + (T, n_x + 1)
         batch_shape = xy.shape[:-2]
 
+        # with a single batch, the common mean and the batch's deviation from it cannot be told apart
+        for name, pooling in (('intercept_pooling', intercept_pooling), ('calendar_pooling', calendar_pooling),
+                              ('innovation_df_pooling', innovation_df_pooling)):
+            if pooling == 'partial' and int(onp.prod(batch_shape)) == 1:
+                raise ValueError(f"{name}='partial' needs more than one batch; with a single batch, "
+                                 "use 'shared' or 'unshared'")
+
         if theta_pooling == 'unshared':
             # separate parameters per batch
             self.theta_batch_shape = batch_shape
@@ -922,8 +975,8 @@ class SARIX():
                              "passed to SARIX and can only be used with transform='none'")
         power = _per_variable(TRANSFORM_POWERS[transform] if input_power is None else input_power, 'input_power',
                               n_vars)
-        if onp.any(power < 0):
-            raise ValueError("input_power must be non-negative")
+        if not onp.all(onp.isfinite(power) & (power >= 0)):
+            raise ValueError("input_power must be finite and non-negative")
         self.scale_power = onp.broadcast_to(power, (n_vars,))
         center_shape = batch_shape + (n_vars,)
         try:
@@ -941,12 +994,15 @@ class SARIX():
         else:
             if calendar_pooling is None:
                 raise ValueError("calendar_pooling must be specified when calendar_labels is given")
+            if transform == 'none' and input_power is None:
+                warnings.warn("calendar_labels given with transform='none' and no input_power, so xy is taken "
+                              "to be on the original scale (input_power=1) and the effects multiply it. If xy "
+                              "was transformed before being passed to SARIX (e.g. log), describe that with "
+                              "input_power and input_center. Pass input_power=1 to silence this warning.")
             labels = onp.asarray(calendar_labels)
 
             if not onp.issubdtype(labels.dtype, onp.integer):
                 raise ValueError("calendar_labels must be integers")
-            if labels.min() < 0:
-                raise ValueError("calendar_labels must be non-negative")
 
             n_timepoints_total = xy.shape[-2] + forecast_horizon
             if labels.ndim < 2 or labels.shape[-2] != n_timepoints_total or labels.shape[-1] not in (1, n_vars):
@@ -954,11 +1010,13 @@ class SARIX():
                     f"calendar_labels must have shape (..., T + forecast_horizon, 1) or "
                     f"(..., T + forecast_horizon, n_x + 1) = (..., {n_timepoints_total}, 1) or (..., {n_timepoints_total}, {n_vars}), "
                     f"but got shape {labels.shape}")
-
             try:
                 labels = onp.broadcast_to(labels, batch_shape + (n_timepoints_total, n_vars))
             except ValueError:
                 raise ValueError(f"calendar_labels must broadcast to shape {batch_shape + (n_timepoints_total, n_vars)}")
+
+            if labels.min() < 0:
+                raise ValueError("calendar_labels must be non-negative")
 
             self.n_calendar = int(labels.max())
             if self.n_calendar == 0:
@@ -1003,8 +1061,9 @@ class SARIX():
             if neg.any():
                 warnings.warn(
                     f"variables {pos[neg].tolist()} have calendar effects but take values below "
-                    "-input_center, which cannot come from a positive quantity on the original scale; "
-                    "check transform, input_power and input_center, as the effects may not be multipliers")
+                    "-input_center (0 by default), which cannot come from a positive quantity on the "
+                    "original scale, so the effects may not be multipliers. If xy was transformed before "
+                    "being passed to SARIX, describe that transformation with input_power and input_center")
 
         # Calculate Fourier features BEFORE differencing
         # Design decision: Fourier terms capture seasonal patterns in levels,
@@ -1274,10 +1333,11 @@ class SARIX():
         they are drawn from the prior. There is one effect per variable with
         calendar effects and label 1, ..., K. An effect is uninformed if its
         label does not occur for that variable in time points 0, ..., T - 1:
-        it never occurs, or occurs only in the forecast horizon. (Every data
-        time point enters the likelihood, including the first
-        d + D * season_period + max_lag, through the differences and lags of
-        the first modeled step.) With 'unshared' pooling, each batch has its
+        it never occurs, or occurs only in the forecast horizon. (The first
+        d + D * season_period + max_lag data time points are conditioned on,
+        not scored by the likelihood, but they still inform the effects
+        through the differences and lags of the later, scored time points.)
+        With 'unshared' pooling, each batch has its
         own effects, so this is checked per batch.
         labels has shape batch_shape + (T + forecast_horizon, n_x + 1).
         """
@@ -1306,18 +1366,19 @@ class SARIX():
                           f"{'; '.join(unobserved)}")
 
 
-    def _calendar_offsets(self, effect, n_sample_dims):
+    def _calendar_offsets(self, effect, n_sample_dims, start=None, stop=None):
         """
         Map sampled calendar effects to time points.
 
         effect has shape sample_shape + self.calendar_batch_shape + (n_adjusted, K),
         with n_sample_dims leading sample dimensions, where
-        n_adjusted = len(self.calendar_variables). Returns eta at every time
-        point for each variable with calendar effects (0 where the label is 0),
-        with shape sample_shape + batch_shape + (T + forecast_horizon, n_adjusted).
+        n_adjusted = len(self.calendar_variables). Returns eta at time points
+        start, ..., stop - 1 of 0, ..., T + forecast_horizon - 1 (all of them by
+        default) for each variable with calendar effects (0 where the label is 0),
+        with shape sample_shape + batch_shape + (n_times, n_adjusted).
         """
         sample_shape = effect.shape[:n_sample_dims]
-        labels = self.calendar_labels[..., self.calendar_variables]  # batch_shape + (T + h, n_adjusted)
+        labels = self.calendar_labels[..., start:stop, self.calendar_variables]  # batch_shape + (n_times, n_adjusted)
         batch_shape = labels.shape[:-2]
         if self.calendar_pooling == 'shared':
             # no batch dimensions in effect; insert size-1 ones so it broadcasts over batches
@@ -1329,11 +1390,11 @@ class SARIX():
         # dimensions under 'shared' pooling.
         full = jnp.concatenate([jnp.zeros(effect.shape[:-1] + (1,)), effect], axis=-1)
         # take_along_axis needs the same number of dimensions as full; it broadcasts the rest
-        # after swapaxes + reshape, dimensions are broadcastable to sample_shape + batch_shape + (n_adjusted, T + h)
-        labels = jnp.swapaxes(labels, -1, -2)  # batch_shape + (n_adjusted, T + h), to index full's last axis
+        # after swapaxes + reshape, dimensions are broadcastable to sample_shape + batch_shape + (n_adjusted, n_times)
+        labels = jnp.swapaxes(labels, -1, -2)  # batch_shape + (n_adjusted, n_times), to index full's last axis
         labels = labels.reshape((1,) * len(sample_shape) + labels.shape)
         # look up each time point's effect in full: eta[..., j, t] = full[..., j, labels[..., j, t]],
-        # then swap back to time before variable: sample_shape + batch_shape + (T + h, n_adjusted)
+        # then swap back to time before variable: sample_shape + batch_shape + (n_times, n_adjusted)
         return jnp.swapaxes(jnp.take_along_axis(full, labels, axis=-1), -1, -2)
 
 
@@ -1346,6 +1407,7 @@ class SARIX():
         dimensions broadcast. Variables without calendar effects are unchanged.
         """
         idx = self.calendar_variables
+        xy = jnp.asarray(xy, dtype=float)  # integer xy (e.g. counts) would truncate the adjusted values
         y = xy[..., idx]
         sign = 1.0 if inverse else -1.0
         lam = jnp.asarray(self._adjusted_power)
@@ -1389,15 +1451,16 @@ class SARIX():
         - future_offsets: the effects at the forecast time points, with shape
           (num_samples,) + batch_shape + (forecast_horizon, n_adjusted).
         """
-        offsets = self._calendar_offsets(self.samples['calendar_effect'], 1)
         T = self.xy_transformed.shape[-2]
         n_diff = self.d + self.D * self.season_period
         n_tail = n_diff + self.max_lag
+        # offsets at the last n_tail data time points and the forecast time points
+        offsets = self._calendar_offsets(self.samples['calendar_effect'], 1, start=T - n_tail)
         z_tail = self._calendar_adjust(jnp.asarray(self.xy_transformed[..., T - n_tail:, :]),
-                                       offsets[..., T - n_tail:T, :])
+                                       offsets[..., :n_tail, :])
         lag_source = diff(z_tail, self.d, self.D, self.season_period)
         base = onp.asarray(z_tail[..., n_tail - n_diff:, :])
-        return lag_source, base, offsets[..., T:, :]
+        return lag_source, base, offsets[..., n_tail:, :]
 
 
     def _calendar_model_data(self):
@@ -1428,7 +1491,7 @@ class SARIX():
                 dist.Normal(loc=jnp.zeros(effect_shape), scale=effect_sd)
             )
         T = self.xy_transformed.shape[-2]
-        offsets = self._calendar_offsets(effect, 0)[..., :T, :]
+        offsets = self._calendar_offsets(effect, 0, stop=T)
         z = self._calendar_adjust(jnp.asarray(self.xy_transformed), offsets)
 
         # Jacobian of the calendar adjustment. The AR likelihood below is written for z, the
@@ -1443,7 +1506,9 @@ class SARIX():
         #     log(dz/dy) = log(1) = 0                              (lam_j == 0, where z = y - eta),
         # and the second case is covered by the same expression because lam_j = 0.
         # Only the time points the likelihood scores count: the first d + D * season_period +
-        # max_lag are conditioned on (they start the differencing and the AR lags), not modeled.
+        # max_lag are conditioned on (they start the differencing and the AR lags), not scored.
+        # They still inform eta through the lags and differences of later points, but they are
+        # not part of the density being transformed, so they add no Jacobian term.
         # Differencing itself has Jacobian 1, so it adds nothing.
         # numpyro.factor adds an arbitrary term to the model's log density (here, log |dz/dy|),
         # alongside the log-likelihood and log-prior terms from numpyro.sample sites.
@@ -1471,16 +1536,12 @@ class SARIX():
             "sigma",
             dist.HalfCauchy(self.sigma_prior_scale * jnp.ones(self.sigma_batch_shape + (self.n_x + 1,))))
 
-        # Lower cholesky factor of the covariance matrix has
-        # standard deviations on the diagonal
-        # The first line below creates (potentially batched) diagonal matrices
-        # with shape self.sigma_batch_shape + (n_x + 1, n_x + 1)
-        # If xy has batch dimensions, we then insert another dimension at
-        # postion -3 for appropriate broadcasting with the time dimension of
-        # observed values
-        Sigma_chol = jnp.expand_dims(sigma, -2) * jnp.eye(sigma.shape[-1])
+        # Innovations are independent across the n_x + 1 variables, with
+        # standard deviations sigma, of shape self.sigma_batch_shape + (n_x + 1,).
+        # If xy has batch dimensions, insert a dimension at position -2 for
+        # broadcasting with the time dimension of observed values
         if len(xy.shape) > 2:
-            Sigma_chol = jnp.expand_dims(Sigma_chol, -3)
+            sigma = jnp.expand_dims(sigma, -2)
 
         if self.max_lag > 0:
             # state transition matrix parameters
@@ -1565,37 +1626,39 @@ class SARIX():
         step_innovations = xy[..., self.max_lag:, :] - step_means
 
         # level-dependent innovation scale: one standard deviation per time point, from the
-        # previous value of the series (xy is not differenced, as d = D = 0). Sigma is diagonal,
-        # so Sigma_chol becomes batch_shape + (T - max_lag, n_x + 1, n_x + 1)
+        # previous value of the series (xy is not differenced, as d = D = 0). sigma becomes
+        # batch_shape + (T - max_lag, n_x + 1)
         if self.sigma_level:
             coef = self._sample_sigma_level_coef()
             offset = numpyro.sample("sigma_level_offset",
                                     dist.Normal(jnp.zeros(xy.shape[-1]), self.sigma_level_offset_prior_scale))
             factor = self._sigma_level_factor(jnp.expand_dims(coef, -2), xy[..., self.max_lag - 1:-1, :],
                                               jnp.expand_dims(self.sigma_level_center, -2), offset)
-            Sigma_chol = jnp.expand_dims(jnp.expand_dims(sigma, -2) * factor, -2) * jnp.eye(sigma.shape[-1])
+            sigma = sigma * factor
 
-        # sample innovations with chosen distribution
+        # sample innovations with chosen distribution, independently for each
+        # variable; to_event(1) makes the variable axis the event dimension
         if self.innovation_dist == 'normal':
             numpyro.sample(
                 "step_innovations",
-                dist.MultivariateNormal(
-                    loc=jnp.zeros((self.n_x + 1,)), scale_tril=Sigma_chol),
+                dist.Normal(loc=0.0, scale=sigma).to_event(1),
                 obs=step_innovations
             )
         else:
             # Student's t, standardized so that sigma is the innovation standard deviation.
+            # Each batch's df is shared by its variables, but each variable has its own
+            # draws, so shock magnitudes are independent across variables.
             # df - 2 has shape innovation_df_batch_shape; with batch dimensions, insert a
-            # dimension for time, as for Sigma_chol
+            # dimension for time, as for sigma
             df_excess = self._sample_innovation_df()
             if len(xy.shape) > 2 and self.innovation_df_pooling != 'shared':
                 df_excess = jnp.expand_dims(df_excess, -1)
             numpyro.sample(
                 "step_innovations",
-                dist.MultivariateStudentT(
-                    df=2.0 + df_excess,
-                    loc=jnp.zeros((self.n_x + 1,)),
-                    scale_tril=_standardized_t_scale_tril(Sigma_chol, df_excess)),
+                dist.StudentT(
+                    df=(2.0 + df_excess)[..., None],
+                    loc=0.0,
+                    scale=_standardized_t_scale(sigma, df_excess)).to_event(1),
                 obs=step_innovations
             )
 
@@ -1607,27 +1670,26 @@ class SARIX():
         innovation_df_batch_shape. Both are recorded in the samples. Working
         with df - 2 avoids rounding it to 0 in float32 when df is close to 2.
 
-        'unshared' and 'shared': df has the Gamma(2, 1 / innovation_df_prior_scale)
-        prior truncated to df > 2 (Juarez and Steel, 2010), written as a
-        positive parameter df - 2 plus the Gamma log density of df; the
-        truncation's normalizing constant does not depend on parameters.
-        'partial': log(df - 2) = mu + sd * decentered for each batch, with
-        decentered ~ Normal(0, 1) (non-centered), mu ~ Normal with the mean and
-        sd of log(df - 2) under that truncated Gamma prior, and
-        sd ~ HalfCauchy(innovation_df_sd_prior_scale).
+        Under every pooling option, each batch's log(df - 2) is Normal(m, s),
+        with (m, s) = innovation_df_log_prior.
+        'unshared' and 'shared': df - 2 is LogNormal(m, s), one per batch or
+        one in all.
+        'partial': log(df - 2) = m + s * (sqrt(rho) * common + sqrt(1 - rho) *
+        decentered), with common (one value) and decentered (one per batch)
+        Normal(0, 1) and rho ~ Uniform(0, 1). This splits the variance s^2
+        into a part common to all batches and a part for each batch, so the
+        marginal prior of each batch's df stays the same for any rho.
         """
         shape = self.innovation_df_batch_shape
+        m, s = self.innovation_df_log_prior
         if self.innovation_df_pooling == 'partial':
-            mu_loc, mu_scale = self.innovation_df_mu_prior
-            mu = numpyro.sample("innovation_df_mu", dist.Normal(mu_loc, mu_scale))
-            sd = numpyro.sample("innovation_df_sd", dist.HalfCauchy(self.innovation_df_sd_prior_scale))
+            rho = numpyro.sample("innovation_df_rho", dist.Uniform(0.0, 1.0))
+            common = numpyro.sample("innovation_df_common", dist.Normal(0.0, 1.0))
             decentered = numpyro.sample("innovation_df_decentered", dist.Normal(jnp.zeros(shape), 1.0))
-            df_excess = numpyro.deterministic("innovation_df_excess", jnp.exp(mu + sd * decentered))
+            log_excess = m + s * (jnp.sqrt(rho) * common + jnp.sqrt(1.0 - rho) * decentered)
+            df_excess = numpyro.deterministic("innovation_df_excess", jnp.exp(log_excess))
         else:
-            df_excess = numpyro.sample("innovation_df_excess",
-                                       dist.ImproperUniform(constraints.positive, shape, ()))
-            numpyro.factor("innovation_df_prior",
-                           dist.Gamma(2.0, 1.0 / self.innovation_df_prior_scale).log_prob(2.0 + df_excess).sum())
+            df_excess = numpyro.sample("innovation_df_excess", dist.LogNormal(m, s).expand(shape))
         numpyro.deterministic("innovation_df", 2.0 + df_excess)
         return df_excess
 
@@ -1719,9 +1781,6 @@ class SARIX():
         # pooling broadcasts above, both have this same leading shape.
         batch_shape = sigma.shape[:-1]
 
-        # convert sigma to a batch of covariance matrix Cholesky factors
-        Sigma_chol = jnp.expand_dims(sigma, -2) * jnp.eye(sigma.shape[-1])
-
         # with calendar effects, the recent (adjusted, differenced) values the
         # forecasts start from depend on the sampled effects
         if self.calendar_labels is not None:
@@ -1788,10 +1847,9 @@ class SARIX():
         # we deal with this in the loop below when adding to the mean for each
         # forecast horizon by dropping the leading dimension when indexing, then
         # inserting an extra dimension at position -2 before adding.
+        # As in the model, innovations are independent across variables.
         if self.innovation_dist == 'normal':
-            innovations = dist.MultivariateNormal(
-                    loc=jnp.zeros((self.n_x + 1,)),
-                    scale_tril=Sigma_chol) \
+            innovations = dist.Normal(loc=0.0, scale=sigma) \
                 .sample(rng_key, sample_shape=(self.forecast_horizon, ))
         else:
             # df - 2 has shape (num_samples,) + innovation_df_batch_shape; broadcast to batch_shape
@@ -1799,10 +1857,10 @@ class SARIX():
             if self.innovation_df_pooling == 'shared':
                 df_excess = df_excess.reshape(df_excess.shape + (1,) * len(xy_batch_shape))
             df_excess = jnp.broadcast_to(df_excess, batch_shape)
-            innovations = dist.MultivariateStudentT(
-                    df=2.0 + df_excess,
-                    loc=jnp.zeros((self.n_x + 1,)),
-                    scale_tril=_standardized_t_scale_tril(Sigma_chol, df_excess)) \
+            innovations = dist.StudentT(
+                    df=(2.0 + df_excess)[..., None],
+                    loc=0.0,
+                    scale=_standardized_t_scale(sigma, df_excess)) \
                 .sample(rng_key, sample_shape=(self.forecast_horizon, ))
 
         # generate step-ahead forecasts iteratively
@@ -1832,8 +1890,8 @@ class SARIX():
             innovation = innovations[h, ...]
             if self.sigma_level:
                 # scale by the level-dependent factor from the previous (observed or simulated)
-                # value; Sigma is diagonal, so this gives standard deviation sigma * factor for
-                # both normal and t innovations
+                # value; innovations are independent across variables, so this gives standard
+                # deviation sigma * factor for both normal and t innovations
                 innovation = innovation * self._sigma_level_factor(
                     sigma_level_coef, recent_lags[..., -1, :], self.sigma_level_center, sigma_level_offset)
             new_y_pred = ar_mean + intercept_mean + fourier_mean + jnp.expand_dims(innovation, -2)
