@@ -258,7 +258,7 @@ class SARIX():
         - 'fourthrt': Fourth root transformation
         - 'log': Natural log transformation
 
-    input_power : float, optional
+    input_power : float or array-like, optional
         Only with transform='none'. Declares that xy was already transformed
         before being passed to SARIX, so that each variable is
         `a * u**input_power - input_center` for some positive quantity `u` on the
