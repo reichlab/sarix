@@ -247,9 +247,16 @@ def test_fit_with_fourier_and_calendar_effects(pooling):
     assert np.isfinite(m.predictions).all()
 
 
-@pytest.mark.parametrize("pooling", ["unshared", "shared", "partial"])
+@pytest.mark.parametrize("pooling", ["unshared", "shared"])
 def test_unbatched_fit(pooling):
     m = SARIX(ar1_data(B=1, T=40)[0], p=1, innovation_dist='t', innovation_df_pooling=pooling, forecast_horizon=2,
               **FAST)
     assert m.samples["innovation_df"].shape == (FAST["num_samples"],)
     assert m.predictions.shape == (FAST["num_samples"], 2, 1)
+
+
+@pytest.mark.parametrize("batch_shape", [(), (1,)])
+def test_partial_df_pooling_needs_more_than_one_batch(batch_shape):
+    xy = ar1_data(B=1, T=40).reshape(*batch_shape, 40, 1)
+    with pytest.raises(ValueError, match="innovation_df_pooling='partial' needs more than one batch"):
+        SARIX(xy, p=1, innovation_dist='t', innovation_df_pooling='partial', **FAST)

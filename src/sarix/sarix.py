@@ -467,7 +467,7 @@ class SARIX():
           per batch) are Normal(0, 1). The share of the prior variance common
           to all batches, innovation_df_rho ~ Uniform(0, 1), is learned. In
           the prior, rho = 0 gives the structure of 'unshared' and rho = 1
-          that of 'shared'.
+          that of 'shared'. Needs more than one batch.
         Required when innovation_dist='t', must be None otherwise. The samples
         hold innovation_df and innovation_df_excess = innovation_df - 2 (used
         for computation, as it keeps its precision when innovation_df is close
@@ -483,7 +483,11 @@ class SARIX():
         under that truncated Gamma. `innovation_df_prior_scale` is the Gamma's
         scale. It mainly moves m. With the default, m is
         about 2.56 and s about 0.97. The prior median of df is about 15 and
-        its 5% and 95% quantiles about 4.6 and 66.
+        its 5% and 95% quantiles about 4.6 and 66. Only these two moments are
+        matched, so the tails differ from the truncated Gamma's: with the
+        default, P(df < 3) is about 0.004 rather than 0.02, and P(df > 100)
+        about 0.02 rather than 0.0005. This prior puts less mass on very
+        heavy tails and more on near-normal ones.
 
     **Forecasting and MCMC**
 
@@ -725,7 +729,8 @@ class SARIX():
         batch_shape = xy.shape[:-2]
 
         # with a single batch, the common mean and the batch's deviation from it cannot be told apart
-        for name, pooling in (('intercept_pooling', intercept_pooling), ('calendar_pooling', calendar_pooling)):
+        for name, pooling in (('intercept_pooling', intercept_pooling), ('calendar_pooling', calendar_pooling),
+                              ('innovation_df_pooling', innovation_df_pooling)):
             if pooling == 'partial' and int(onp.prod(batch_shape)) == 1:
                 raise ValueError(f"{name}='partial' needs more than one batch; with a single batch, "
                                  "use 'shared' or 'unshared'")
