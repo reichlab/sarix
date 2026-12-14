@@ -264,8 +264,9 @@ class SARIX():
         `a * u**input_power - input_center` for some positive quantity `u` on the
         original scale and some `a > 0`. `input_power=0` means `a * log(u) -
         input_center`. A scalar, or shape (n_x + 1,) for one power per
-        variable. Default 1 (xy is on the original scale). Calendar effects
-        multiply u, so they need to know this scale. Used only for calendar
+        variable. Default 1 (xy is on the original scale); with calendar
+        effects, leaving it out gives a warning. Calendar effects multiply u,
+        so they need to know this scale. Used only for calendar
         effects: xy is modeled as given, and predictions are returned on its
         scale. For example, for xy = sqrt(u) - m, pass input_power=0.5 and
         input_center=m.
@@ -328,6 +329,7 @@ class SARIX():
           batch levels are tightly clustered (so intercept_sd is near 0) and
           the model has autoregressive terms; check the divergence count
           reported by MCMC and consider more warmup iterations if it is high.
+          Needs more than one batch.
         Required when include_intercept is True, must be None otherwise.
 
     calendar_pooling : {'unshared', 'shared', 'partial'}, required if calendar_labels given
@@ -344,6 +346,7 @@ class SARIX():
           calendar_effect_decentered ~ Normal(0, 1), which reduces divergent
           transitions when the effects are tightly clustered
           (calendar_effect_sd near 0); check `num_divergences` after fitting.
+          Needs more than one batch.
         Required when calendar_labels is given, must be None otherwise.
 
     **Prior scales**
@@ -382,7 +385,11 @@ class SARIX():
         'partial', the spread of each batch's effects around
         calendar_effect_mu. It is on the scale of the effects (log
         multipliers; see Notes), so an sd of 1 means multipliers of roughly
-        exp(-1) to exp(1).
+        exp(-1) to exp(1). Because the sd is shared, the effects of all
+        variables with calendar effects should be on comparable scales. Log
+        multipliers (power > 0) are. With input_power=0 the effects are shifts
+        on each variable's own xy scale, so such a variable shares the sd
+        with variables whose effects are in different units.
 
     calendar_effect_mu_prior_scale : float or array_like, default=1.0
         Scale of the Normal(0, calendar_effect_mu_prior_scale) prior on the
@@ -596,6 +603,12 @@ class SARIX():
         # xy has shape batch_shape + (T, n_x + 1)
         batch_shape = xy.shape[:-2]
 
+        # with a single batch, the common mean and the batch's deviation from it cannot be told apart
+        for name, pooling in (('intercept_pooling', intercept_pooling), ('calendar_pooling', calendar_pooling)):
+            if pooling == 'partial' and int(onp.prod(batch_shape)) == 1:
+                raise ValueError(f"{name}='partial' needs more than one batch; with a single batch, "
+                                 "use 'shared' or 'unshared'")
+
         if theta_pooling == 'unshared':
             # separate parameters per batch
             self.theta_batch_shape = batch_shape
@@ -661,6 +674,11 @@ class SARIX():
         else:
             if calendar_pooling is None:
                 raise ValueError("calendar_pooling must be specified when calendar_labels is given")
+            if transform == 'none' and input_power is None:
+                warnings.warn("calendar_labels given with transform='none' and no input_power, so xy is taken "
+                              "to be on the original scale (input_power=1) and the effects multiply it. If xy "
+                              "was transformed before being passed to SARIX (e.g. log), describe that with "
+                              "input_power and input_center. Pass input_power=1 to silence this warning.")
             labels = onp.asarray(calendar_labels)
 
             if not onp.issubdtype(labels.dtype, onp.integer):

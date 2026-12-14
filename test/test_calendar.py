@@ -12,6 +12,10 @@ from sarix.sarix import SARIX
 
 FAST = dict(num_warmup=20, num_samples=20, num_chains=1)
 
+# most tests use positive data on the original scale with the default input_power; see
+# test_warns_when_input_power_not_given for the warning itself
+pytestmark = pytest.mark.filterwarnings("ignore:calendar_labels given with transform='none' and no input_power")
+
 
 def ar1_data(B=2, T=60, phi=0.7, sd=0.1, seed=0):
     rng = np.random.default_rng(seed)
@@ -78,7 +82,7 @@ def test_validation(kwargs, match):
 
 def _fit_with_labels(lab, pooling='shared', T=30, h=2):
     xy = ar1_data(B=2, T=T)[..., None] + 5.0
-    return SARIX(xy, p=1, theta_pooling='shared', sigma_pooling='shared', calendar_labels=cal(lab),
+    return SARIX(xy, p=1, theta_pooling='shared', sigma_pooling='shared', input_power=1.0, calendar_labels=cal(lab),
                  calendar_pooling=pooling, forecast_horizon=h, **FAST)
 
 
@@ -180,7 +184,7 @@ def test_no_calendar_no_new_sample_sites():
 # ---------------------------------------------------------------------------------------------
 
 
-def manual_log_density(x, lab, params, lam, c, d, p=1):
+def manual_log_density(x, lab, params, lam, c, d, p=1, D=0, s=1):
     """log p(x) written out directly: AR(1) (shared theta) on the differenced adjusted target."""
     T = x.shape[-1]
     eta = np.concatenate([[0.0], np.asarray(params['calendar_effect']).ravel()])[lab[:T]]  # (T,) shared
@@ -188,7 +192,10 @@ def manual_log_density(x, lab, params, lam, c, d, p=1):
         z = x - eta
     else:
         z = np.exp(-lam * eta) * (x + c[:, None]) - c[:, None]
-    w = np.diff(z, n=d, axis=-1)
+    w = z
+    for _ in range(D):
+        w = w[:, s:] - w[:, :-s]
+    w = np.diff(w, n=d, axis=-1)
     theta = float(params['theta'][0])
     innov = w[:, p:] - theta * w[:, :-p]
     sigma = params['sigma']  # (B, 1) unshared
@@ -198,30 +205,33 @@ def manual_log_density(x, lab, params, lam, c, d, p=1):
     lp += dist.Normal(0.0, params['theta_sd']).log_prob(params['theta']).sum()
     lp += dist.HalfCauchy(1.0).log_prob(params['calendar_effect_sd']).sum()
     lp += dist.Normal(0.0, params['calendar_effect_sd']).log_prob(params['calendar_effect']).sum()
-    n_skip = d + p
+    n_skip = d + D * s + p
     lp += -lam * eta[n_skip:].sum() * x.shape[0]  # Jacobian, per batch
     return float(lp)
 
 
-@pytest.mark.parametrize("transform, input_power, center, d", [
-    ('none', 0.25, np.array([1.0, 2.0]), 0),
-    ('none', 0.25, np.array([1.0, 2.0]), 1),
-    ('none', None, np.array([0.0, 0.0]), 1),
-    ('log', None, np.array([0.0, 0.0]), 1),
+@pytest.mark.parametrize("transform, input_power, center, d, D", [
+    ('none', 0.25, np.array([1.0, 2.0]), 0, 0),
+    ('none', 0.25, np.array([1.0, 2.0]), 1, 0),
+    ('none', 0.25, np.array([1.0, 2.0]), 0, 1),
+    ('none', 0.25, np.array([1.0, 2.0]), 1, 1),
+    ('none', None, np.array([0.0, 0.0]), 1, 0),
+    ('log', None, np.array([0.0, 0.0]), 1, 0),
 ])
-def test_log_density_matches_manual(transform, input_power, center, d):
-    T, h = 40, 2
+def test_log_density_matches_manual(transform, input_power, center, d, D):
+    T, h, s = 40, 2, 4
     x = ar1_data(B=2, T=T) + (3.0 if transform == 'log' else 0.5)
     lab = labels(T, h)
     kw = dict(input_power=input_power, input_center=center[:, None]) if transform == 'none' else {}
-    m = SARIX(x[..., None], p=1, d=d, transform=transform, theta_pooling='shared', sigma_pooling='unshared',
-              calendar_labels=cal(lab), calendar_pooling='shared', forecast_horizon=h, **FAST, **kw)
+    m = SARIX(x[..., None], p=1, d=d, D=D, season_period=s, transform=transform, theta_pooling='shared',
+              sigma_pooling='unshared', calendar_labels=cal(lab), calendar_pooling='shared', forecast_horizon=h,
+              **FAST, **kw)
     params = {'sigma': jnp.array([[0.2], [0.3]]), 'theta_sd': jnp.array([0.8]), 'theta': jnp.array([0.5]),
               'calendar_effect_sd': jnp.array([0.6]), 'calendar_effect': jnp.array([[0.3, -0.2]])}
     got, _ = log_density(m.model, (m.xy,), {}, params)
     xm = np.log(x) if transform == 'log' else x
     lam = 0.0 if transform == 'log' else (1.0 if input_power is None else input_power)
-    np.testing.assert_allclose(float(got), manual_log_density(xm, lab, params, lam, center, d), rtol=1e-5)
+    np.testing.assert_allclose(float(got), manual_log_density(xm, lab, params, lam, center, d, D=D, s=s), rtol=1e-5)
 
 
 def two_variable_setup(T, h):
@@ -298,25 +308,34 @@ def test_log_density_partial_pooling():
 # ---------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("d", [0, 1])
-def test_forecasts_mapped_back(d):
+@pytest.mark.parametrize("d, D", [(0, 0), (1, 0), (0, 1), (1, 1)])
+def test_forecasts_mapped_back(d, D):
     """predictions = inverse adjustment of (differencing inverted from the adjusted series)."""
-    T, h = 40, 6
+    T, h, s = 40, 6, 4
     lam, c = 0.25, np.array([1.0, 2.0])
     x = ar1_data(B=2, T=T)
     lab = labels(T, h, period=7)
     assert lab[T:].any() and (lab[T:] == 0).any()
-    m = SARIX(x[..., None], p=1, d=d, theta_pooling='shared', sigma_pooling='shared', input_power=lam,
-              input_center=c[:, None], calendar_labels=cal(lab), calendar_pooling='unshared', forecast_horizon=h, **FAST)
+    m = SARIX(x[..., None], p=1, d=d, D=D, season_period=s, theta_pooling='shared', sigma_pooling='shared',
+              input_power=lam, input_center=c[:, None], calendar_labels=cal(lab), calendar_pooling='unshared',
+              forecast_horizon=h, **FAST)
     eta = np.asarray(m.samples['calendar_effect'])[..., 0, :]  # (S, B, K): the target, the only variable
     assert eta.shape == (20, 2, 2)
     full = np.concatenate([np.zeros(eta.shape[:-1] + (1,)), eta], -1)  # (S, B, K + 1)
     e_hist = full[..., lab[:T]]  # (S, B, T)
     e_fut = full[..., lab[T:]]  # (S, B, h)
     z = np.exp(-lam * e_hist) * (x + c[:, None]) - c[:, None]
-    zp = m.predictions_modeled_scale[..., 0]  # (S, B, h)
-    if d == 1:
-        zp = z[..., -1:] + np.cumsum(zp, -1)
+    w = m.predictions_modeled_scale[..., 0]  # (S, B, h), differenced
+    # invert differencing: w[t] = sum_k coef[k] * z[t - k] for (1 - B)^d (1 - B^s)^D = sum_k coef[k] B^k
+    coef = np.array([1.0])
+    for _ in range(d):
+        coef = np.convolve(coef, [1.0, -1.0])
+    for _ in range(D):
+        coef = np.convolve(coef, [1.0] + [0.0] * (s - 1) + [-1.0])
+    ext = np.concatenate([np.broadcast_to(z, w.shape[:-1] + (T,)), np.zeros_like(w)], -1)
+    for t in range(T, T + h):
+        ext[..., t] = w[..., t - T] - sum(coef[k] * ext[..., t - k] for k in range(1, len(coef)))
+    zp = ext[..., T:]
     expect = np.exp(lam * e_fut) * (zp + c[:, None]) - c[:, None]
     np.testing.assert_allclose(m.predictions[..., 0], expect, rtol=1e-5, atol=1e-6)
 
@@ -477,6 +496,27 @@ def test_diff_accepts_array_likes():
     np.testing.assert_allclose(diff(pd.DataFrame(x), d=2), expect)
 
 
+@pytest.mark.filterwarnings("default")
+def test_warns_when_input_power_not_given():
+    xy = ar1_data(B=2, T=30)[..., None] + 5.0
+    common = dict(p=1, theta_pooling='shared', sigma_pooling='shared', calendar_labels=cal(labels(30, 1)),
+                  calendar_pooling='shared', forecast_horizon=1, **FAST)
+    with pytest.warns(UserWarning, match="calendar_labels given with transform='none' and no input_power"):
+        SARIX(xy, **common)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        SARIX(xy, input_power=1.0, **common)
+        SARIX(np.exp(xy), transform='log', **common)
+
+
+@pytest.mark.parametrize("batch_shape", [(), (1,)])
+def test_partial_pooling_needs_more_than_one_batch(batch_shape):
+    xy = ar1_data(B=1, T=30)[0].reshape(batch_shape + (30, 1)) + 5.0
+    with pytest.raises(ValueError, match="calendar_pooling='partial' needs more than one batch"):
+        SARIX(xy, p=1, input_power=1.0, calendar_labels=cal(labels(30, 1)), calendar_pooling='partial',
+              forecast_horizon=1, **FAST)
+
+
 def test_warns_when_values_below_negative_center():
     """With power > 0, xy + input_center < 0 cannot come from a positive original-scale quantity."""
     xy = ar1_data(B=2, T=30)[..., None]  # centred around 0
@@ -485,7 +525,7 @@ def test_warns_when_values_below_negative_center():
                   calendar_pooling='shared', forecast_horizon=1, **FAST)
     with warnings.catch_warnings():  # the same data with a centre that makes them positive
         warnings.simplefilter("error")
-        SARIX(xy, p=1, theta_pooling='shared', sigma_pooling='shared', input_center=5.0,
+        SARIX(xy, p=1, theta_pooling='shared', sigma_pooling='shared', input_power=1.0, input_center=5.0,
               calendar_labels=cal(labels(30, 1)), calendar_pooling='shared', forecast_horizon=1, **FAST)
 
 
