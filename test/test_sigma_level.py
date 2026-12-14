@@ -53,18 +53,27 @@ def _factor(coef, x):
         (dict(sigma_level=True, sigma_level_pooling='shared', sigma_level_prior_scale=np.nan), "must be positive"),
         (dict(sigma_level=True, sigma_level_pooling='shared', sigma_level_prior_scale=np.inf), "must be positive"),
         (dict(sigma_level=True, sigma_level_pooling='partial', sigma_level_sd_prior_scale=None),
-         "sigma_level_sd_prior_scale must be positive"),
+         "sigma_level_sd_prior_scale must be a positive"),
         (dict(sigma_level=True, sigma_level_pooling='partial', sigma_level_sd_prior_scale=np.nan),
-         "sigma_level_sd_prior_scale must be positive"),
+         "sigma_level_sd_prior_scale must be a positive"),
         (dict(sigma_level=True, sigma_level_pooling='shared', sigma_level_prior_scale=[1.0, 2.0]), "must be a scalar"),
         (dict(sigma_level=True, sigma_level_pooling='shared', sigma_level_offset_prior_scale=0.0),
-         "sigma_level_offset_prior_scale must be positive"),
+         "sigma_level_offset_prior_scale must be a positive"),
+        (dict(sigma_level=True, sigma_level_pooling='shared', sigma_level_offset_prior_scale=[1.0, 2.0]),
+         "sigma_level_offset_prior_scale must be a positive, finite scalar"),
+        (dict(sigma_level=True, sigma_level_pooling='partial', sigma_level_sd_prior_scale=[1.0, 2.0]),
+         "sigma_level_sd_prior_scale must be a positive, finite scalar"),
     ],
 )
 def test_validation(kwargs, match):
     args = dict(p=1) | kwargs
     with pytest.raises(ValueError, match=match):
         SARIX(ar1_data(T=30), **args, **FAST)
+
+
+def test_partial_pooling_needs_more_than_one_batch():
+    with pytest.raises(ValueError, match="sigma_level_pooling='partial' needs more than one batch"):
+        SARIX(ar1_data(B=1, T=30)[0], p=1, sigma_level=True, sigma_level_pooling='partial', **FAST)
 
 
 def test_unused_prior_scales_are_not_validated():

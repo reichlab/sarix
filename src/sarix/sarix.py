@@ -174,6 +174,17 @@ def _all_positive(value):
     return bool(onp.all(onp.isfinite(value) & (value > 0)))
 
 
+def _positive_scalar(value):
+    """
+    Whether value is a positive, finite scalar. Arrays, None and non-numeric
+    values give False.
+    """
+    try:
+        return onp.ndim(value) == 0 and 0 < float(value) < onp.inf
+    except (TypeError, ValueError):
+        return False
+
+
 def _log_softplus(u):
     """
     log(softplus(u)), also for very negative u, where softplus(u) underflows
@@ -450,7 +461,7 @@ class SARIX():
           Normal(0, 1) (non-centered), sigma_level_mu ~
           Normal(0, sigma_level_prior_scale) and sigma_level_sd /
           sigma_level_prior_scale ~ HalfCauchy(sigma_level_sd_prior_scale),
-          each per variable.
+          each per variable. Needs more than one batch.
         For how the coefficients are sampled, see Notes. sigma_level_offset is
         always shared across batches, whatever the pooling.
         Required when sigma_level is True, must be None otherwise. The
@@ -856,11 +867,7 @@ class SARIX():
         self.innovation_df_prior_scale = innovation_df_prior_scale
         if innovation_dist == 't':
             # the prior scale is only checked when it is used; arrays, NaN, inf and None are rejected
-            try:
-                valid = onp.ndim(innovation_df_prior_scale) == 0 and 0 < float(innovation_df_prior_scale) < onp.inf
-            except (TypeError, ValueError):
-                valid = False
-            if not valid:
+            if not _positive_scalar(innovation_df_prior_scale):
                 raise ValueError("innovation_df_prior_scale must be a positive, finite scalar")
             # location and scale of the Normal prior on log(df - 2)
             self.innovation_df_log_prior = _log_df_excess_moments(float(innovation_df_prior_scale))
@@ -878,16 +885,17 @@ class SARIX():
             raise ValueError("sigma_level requires d=0 and D=0")
         if sigma_level and self.max_lag == 0:
             raise ValueError("sigma_level requires at least one autoregressive lag (p > 0 or P > 0)")
-        # the prior scales are only checked when they are used; NaN, inf and None are rejected
+        # the prior scales are only checked when they are used; NaN, inf and None are rejected, and
+        # arrays too except for sigma_level_prior_scale
         if sigma_level and sigma_level_prior_scale is not None:
             sigma_level_prior_scale = _per_variable(sigma_level_prior_scale, 'sigma_level_prior_scale',
                                                     xy.shape[-1])
             if not _all_positive(sigma_level_prior_scale):
                 raise ValueError("sigma_level_prior_scale must be positive and finite")
-        if sigma_level_pooling == 'partial' and not _all_positive(sigma_level_sd_prior_scale):
-            raise ValueError("sigma_level_sd_prior_scale must be positive and finite")
-        if sigma_level and not _all_positive(sigma_level_offset_prior_scale):
-            raise ValueError("sigma_level_offset_prior_scale must be positive and finite")
+        if sigma_level_pooling == 'partial' and not _positive_scalar(sigma_level_sd_prior_scale):
+            raise ValueError("sigma_level_sd_prior_scale must be a positive, finite scalar")
+        if sigma_level and not _positive_scalar(sigma_level_offset_prior_scale):
+            raise ValueError("sigma_level_offset_prior_scale must be a positive, finite scalar")
         self.sigma_level = bool(sigma_level)
         self.sigma_level_offset_prior_scale = sigma_level_offset_prior_scale
         self.sigma_level_pooling = sigma_level_pooling
@@ -919,7 +927,8 @@ class SARIX():
 
         # with a single batch, the common mean and the batch's deviation from it cannot be told apart
         for name, pooling in (('intercept_pooling', intercept_pooling), ('calendar_pooling', calendar_pooling),
-                              ('innovation_df_pooling', innovation_df_pooling)):
+                              ('innovation_df_pooling', innovation_df_pooling),
+                              ('sigma_level_pooling', sigma_level_pooling)):
             if pooling == 'partial' and int(onp.prod(batch_shape)) == 1:
                 raise ValueError(f"{name}='partial' needs more than one batch; with a single batch, "
                                  "use 'shared' or 'unshared'")
@@ -1767,11 +1776,12 @@ class SARIX():
         if self.sigma_level:
             sigma_level_coef = self.samples['sigma_level_coef']
             if self.sigma_level_pooling == 'shared':
-                # (num_samples, n_x + 1) -> (num_samples,) + xy_batch_shape + (n_x + 1,)
+                # (num_samples, n_x + 1) -> (num_samples,) + (1,) * len(xy_batch_shape) + (n_x + 1,),
+                # which broadcasts against the batches
                 ones = (1,) * len(xy_batch_shape)
                 sigma_level_coef = sigma_level_coef.reshape(
                     sigma_level_coef.shape[:1] + ones + sigma_level_coef.shape[-1:])
-            # (num_samples, n_x + 1) -> (num_samples,) + xy_batch_shape + (n_x + 1,)
+            # likewise for the offset, which is shared across batches under every pooling
             offset = self.samples['sigma_level_offset']
             sigma_level_offset = offset.reshape(offset.shape[:1] + (1,) * len(xy_batch_shape) + offset.shape[-1:])
 
