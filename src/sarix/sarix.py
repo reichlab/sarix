@@ -181,17 +181,22 @@ def _log_df_excess_moments(df_prior_scale):
     return mean, onp.sqrt(onp.pi ** 2 / 6 - w ** 2)
 
 
-def _standardized_t_scale_tril(scale_tril, df_excess):
+def _standardized_t_scale(sigma, df_excess):
     """
-    Lower-triangular scale matrix (scale_tril) of a multivariate t with
-    df = 2 + df_excess degrees of freedom whose covariance is
-    scale_tril @ scale_tril.T:
-    scale_tril * sqrt((df - 2) / df). Taking df_excess = df - 2 rather than df
-    avoids rounding df - 2 to 0 in float32 when df is close to 2.
-    df_excess broadcasts against the batch shape of scale_tril.
+    Scale of a Student's t with df = 2 + df_excess degrees of freedom whose
+    standard deviation is sigma: sigma * sqrt((df - 2) / df). Taking
+    df_excess = df - 2 rather than df avoids rounding df - 2 to 0 in float32
+    when df is close to 2.
+
+    sigma has shape batch_shape + (n,), one standard deviation per variable.
+    df_excess has a shape that broadcasts against batch_shape, e.g.
+    batch_shape itself or () for a single df: each batch's df is shared by
+    its n variables. The return value has the shape of sigma. The factor has
+    the shape of df_excess, so a trailing axis is added to it to scale all n
+    variables in a batch by that batch's factor.
     """
     factor = jnp.sqrt(df_excess / (2.0 + df_excess))
-    return scale_tril * factor[..., None, None]
+    return sigma * factor[..., None]
 
 
 def _format_options(options):
@@ -426,22 +431,26 @@ class SARIX():
     **Innovation distribution**
 
     innovation_dist : {'normal', 't'}, default='normal'
-        Distribution of the innovations.
-        - 'normal': multivariate normal with standard deviations sigma.
-        - 't': multivariate Student's t with innovation_df > 2 degrees of
-          freedom, standardized so that sigma is still the standard deviation:
-          its scale is sigma * sqrt((innovation_df - 2) / innovation_df). The
-          tails are heavier than the normal's, with the same variance.
+        Distribution of the innovations. Innovations are independent across
+        the variables in xy (the target and any covariates).
+        - 'normal': normal with standard deviation sigma.
+        - 't': Student's t with innovation_df > 2 degrees of freedom,
+          standardized so that sigma is still the standard deviation: its
+          scale is sigma * sqrt((innovation_df - 2) / innovation_df). The
+          tails are heavier than the normal's, with the same variance. Each
+          batch's innovation_df is shared by all its variables, but each
+          variable has its own draws, so a large shock to one variable does
+          not make large shocks to the others more likely.
 
     innovation_df_pooling : {'unshared', 'shared', 'partial'}, required if innovation_dist='t'
         How to share the degrees of freedom of t innovations across batches.
-        Each batch's df has the prior below under every option; the options
-        differ only in how the batches' df are related.
+        Each batch's df has the prior described under `innovation_df_prior_scale`
+        for every option; the options differ only in how the batches' df are related.
         - 'unshared': Separate, independent df per batch/location
         - 'shared': Single df shared across all batches
         - 'partial': Separate df per batch/location, correlated across
-          batches. With m and s the location and scale of the prior (see
-          innovation_df_prior_scale), log(innovation_df - 2) =
+          batches. Using m and s to denote the location and scale of the prior
+          (see innovation_df_prior_scale), log(innovation_df - 2) =
           m + s * (sqrt(innovation_df_rho) * innovation_df_common +
           sqrt(1 - innovation_df_rho) * innovation_df_decentered), where
           innovation_df_common (one value) and innovation_df_decentered (one
@@ -457,12 +466,14 @@ class SARIX():
     innovation_df_prior_scale : float, default=10.0
         Sets the prior on the degrees of freedom. innovation_df - 2 has a
         log-normal prior, log(innovation_df - 2) ~ Normal(m, s), so df > 2 and
-        the innovation variance is finite. This approximates the prior of
-        Juárez and Steel (2010; see Notes), Gamma(shape 2, scale
-        innovation_df_prior_scale) truncated to df > 2: m and s are the mean
-        and standard deviation of log(df - 2) under that truncated Gamma. With
-        the default, m is about 2.56 and s about 0.97: the prior median of df
-        is about 15 and its 5% and 95% quantiles about 4.6 and 66.
+        the innovation variance is finite. The parameters m and s are chosen to
+        approximate the prior of Juárez and Steel (2010; see Notes),
+        Gamma(shape 2, scale innovation_df_prior_scale) truncated to df > 2.
+        That is, m and s are the mean and standard deviation of log(df - 2)
+        under that truncated Gamma. `innovation_df_prior_scale` is the Gamma's
+        scale. It mainly moves m. With the default, m is
+        about 2.56 and s about 0.97. The prior median of df is about 15 and
+        its 5% and 95% quantiles about 4.6 and 66.
 
     **Forecasting and MCMC**
 
@@ -1250,16 +1261,12 @@ class SARIX():
             "sigma",
             dist.HalfCauchy(self.sigma_prior_scale * jnp.ones(self.sigma_batch_shape + (self.n_x + 1,))))
 
-        # Lower cholesky factor of the covariance matrix has
-        # standard deviations on the diagonal
-        # The first line below creates (potentially batched) diagonal matrices
-        # with shape self.sigma_batch_shape + (n_x + 1, n_x + 1)
-        # If xy has batch dimensions, we then insert another dimension at
-        # postion -3 for appropriate broadcasting with the time dimension of
-        # observed values
-        Sigma_chol = jnp.expand_dims(sigma, -2) * jnp.eye(sigma.shape[-1])
+        # Innovations are independent across the n_x + 1 variables, with
+        # standard deviations sigma, of shape self.sigma_batch_shape + (n_x + 1,).
+        # If xy has batch dimensions, insert a dimension at position -2 for
+        # broadcasting with the time dimension of observed values
         if len(xy.shape) > 2:
-            Sigma_chol = jnp.expand_dims(Sigma_chol, -3)
+            sigma = jnp.expand_dims(sigma, -2)
 
         if self.max_lag > 0:
             # state transition matrix parameters
@@ -1343,27 +1350,29 @@ class SARIX():
         # with shape (batch_shape, T - self.max_lag, n_x + 1)
         step_innovations = xy[..., self.max_lag:, :] - step_means
 
-        # sample innovations with chosen distribution
+        # sample innovations with chosen distribution, independently for each
+        # variable; to_event(1) makes the variable axis the event dimension
         if self.innovation_dist == 'normal':
             numpyro.sample(
                 "step_innovations",
-                dist.MultivariateNormal(
-                    loc=jnp.zeros((self.n_x + 1,)), scale_tril=Sigma_chol),
+                dist.Normal(loc=0.0, scale=sigma).to_event(1),
                 obs=step_innovations
             )
         else:
             # Student's t, standardized so that sigma is the innovation standard deviation.
+            # Each batch's df is shared by its variables, but each variable has its own
+            # draws, so shock magnitudes are independent across variables.
             # df - 2 has shape innovation_df_batch_shape; with batch dimensions, insert a
-            # dimension for time, as for Sigma_chol
+            # dimension for time, as for sigma
             df_excess = self._sample_innovation_df()
             if len(xy.shape) > 2 and self.innovation_df_pooling != 'shared':
                 df_excess = jnp.expand_dims(df_excess, -1)
             numpyro.sample(
                 "step_innovations",
-                dist.MultivariateStudentT(
-                    df=2.0 + df_excess,
-                    loc=jnp.zeros((self.n_x + 1,)),
-                    scale_tril=_standardized_t_scale_tril(Sigma_chol, df_excess)),
+                dist.StudentT(
+                    df=(2.0 + df_excess)[..., None],
+                    loc=0.0,
+                    scale=_standardized_t_scale(sigma, df_excess)).to_event(1),
                 obs=step_innovations
             )
 
@@ -1438,9 +1447,6 @@ class SARIX():
         # pooling broadcasts above, both have this same leading shape.
         batch_shape = sigma.shape[:-1]
 
-        # convert sigma to a batch of covariance matrix Cholesky factors
-        Sigma_chol = jnp.expand_dims(sigma, -2) * jnp.eye(sigma.shape[-1])
-
         # with calendar effects, the recent (adjusted, differenced) values the
         # forecasts start from depend on the sampled effects
         if self.calendar_labels is not None:
@@ -1507,10 +1513,9 @@ class SARIX():
         # we deal with this in the loop below when adding to the mean for each
         # forecast horizon by dropping the leading dimension when indexing, then
         # inserting an extra dimension at position -2 before adding.
+        # As in the model, innovations are independent across variables.
         if self.innovation_dist == 'normal':
-            innovations = dist.MultivariateNormal(
-                    loc=jnp.zeros((self.n_x + 1,)),
-                    scale_tril=Sigma_chol) \
+            innovations = dist.Normal(loc=0.0, scale=sigma) \
                 .sample(rng_key, sample_shape=(self.forecast_horizon, ))
         else:
             # df - 2 has shape (num_samples,) + innovation_df_batch_shape; broadcast to batch_shape
@@ -1518,10 +1523,10 @@ class SARIX():
             if self.innovation_df_pooling == 'shared':
                 df_excess = df_excess.reshape(df_excess.shape + (1,) * len(xy_batch_shape))
             df_excess = jnp.broadcast_to(df_excess, batch_shape)
-            innovations = dist.MultivariateStudentT(
-                    df=2.0 + df_excess,
-                    loc=jnp.zeros((self.n_x + 1,)),
-                    scale_tril=_standardized_t_scale_tril(Sigma_chol, df_excess)) \
+            innovations = dist.StudentT(
+                    df=(2.0 + df_excess)[..., None],
+                    loc=0.0,
+                    scale=_standardized_t_scale(sigma, df_excess)) \
                 .sample(rng_key, sample_shape=(self.forecast_horizon, ))
 
         # generate step-ahead forecasts iteratively

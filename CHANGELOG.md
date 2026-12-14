@@ -9,8 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **t-distributed innovations**: new `innovation_dist` parameter (`'normal'`, the default, or `'t'`). With
-  `'t'`, innovations are multivariate Student's t with `innovation_df` > 2 degrees of freedom, standardized so
-  that `sigma` remains the innovation standard deviation. `innovation_df` - 2 has a log-normal prior, so the
+  `'t'`, innovations are Student's t with `innovation_df` > 2 degrees of freedom, standardized so that `sigma`
+  remains the innovation standard deviation. Innovations are independent across variables; each batch's
+  `innovation_df` is shared by all its variables. `innovation_df` - 2 has a log-normal prior, so the
   variance is finite. Its log-mean and log-sd match those of the Juárez and Steel (2010) prior,
   Gamma(shape 2, scale `innovation_df_prior_scale`) truncated to `innovation_df` > 2 (default scale 10)
   - New `innovation_df_pooling` parameter (`'unshared'`, `'shared'` or `'partial'`), required with

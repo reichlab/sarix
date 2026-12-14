@@ -10,7 +10,7 @@ import pytest
 from numpyro import handlers
 from numpyro.infer import Predictive
 
-from sarix.sarix import SARIX, _log_df_excess_moments, _standardized_t_scale_tril
+from sarix.sarix import SARIX, _log_df_excess_moments, _standardized_t_scale
 
 FAST = dict(num_warmup=20, num_samples=20, num_chains=1)
 
@@ -145,18 +145,60 @@ def test_partial_pooling_df(rho):
     assert (m.samples["innovation_df"] > 2).all()
 
 
-def test_standardized_t_scale_tril_gives_intended_covariance():
-    """Draws from the multivariate t with the standardized scale_tril have covariance scale_tril @ scale_tril.T,
-    for each batch's df. df is kept above 4 so the sample covariance has finite variance."""
-    scale_tril = jnp.array([[1.0, 0.0, 0.0], [0.5, 2.0, 0.0], [-0.3, 0.4, 0.5]])
-    scale_tril = jnp.stack([scale_tril, 0.1 * scale_tril])
+def test_standardized_t_scale_gives_sd_sigma():
+    """Draws from the t with the standardized scale have sd sigma for each variable, with each batch's df
+    shared by its variables. df is kept above 4 so the sample sd has finite variance."""
+    sigma = jnp.array([[1.0, 2.0, 0.5], [0.1, 0.2, 0.05]])
     df_excess = jnp.array([4.0, 28.0])
-    d = dist.MultivariateStudentT(2.0 + df_excess, jnp.zeros(3), _standardized_t_scale_tril(scale_tril, df_excess))
+    d = dist.StudentT((2.0 + df_excess)[..., None], 0.0, _standardized_t_scale(sigma, df_excess))
     x = np.asarray(d.sample(jax.random.PRNGKey(0), (500_000,)), dtype=np.float64)
-    for b in range(2):
-        expected = np.asarray(scale_tril[b] @ scale_tril[b].T)
-        np.testing.assert_allclose(np.cov(x[:, b, :], rowvar=False), expected,
-                                   atol=0.03 * np.abs(expected).max())
+    np.testing.assert_allclose(x.std(axis=0), sigma, rtol=0.03)
+
+
+def _two_variable_data(B=2, T=30):
+    """ar1_data with a second, independent AR(1) series as a covariate."""
+    return np.concatenate([ar1_data(B=B, T=T, seed=0), ar1_data(B=B, T=T, seed=1)], axis=-1)
+
+
+@pytest.mark.parametrize("innovation_dist", ["normal", "t"])
+def test_likelihood_independent_across_variables(innovation_dist):
+    """The innovations' log density is a sum of univariate log densities over the variables, with each batch's
+    df shared by its variables. A multivariate t would not factor this way."""
+    t_args = dict(innovation_df_pooling='unshared') if innovation_dist == 't' else {}
+    m = SARIX(_two_variable_data(), p=1, theta_pooling='shared', sigma_pooling='unshared',
+              innovation_dist=innovation_dist, **t_args, **FAST)
+    sigma = jnp.array([[0.1, 0.3], [0.2, 0.05]])
+    values = {"theta_sd": jnp.ones(1), "theta": jnp.full(m.samples["theta"].shape[1:], 0.2), "sigma": sigma}
+    df = jnp.array([2.5, 6.0])
+    if innovation_dist == 't':
+        values["innovation_df_excess"] = df - 2
+    site = _trace(m, values)["step_innovations"]
+    innov = site["value"]
+    assert site["fn"].event_shape == (2,)
+    sd = sigma[:, None, :]
+    if innovation_dist == 'normal':
+        expected = dist.Normal(0.0, sd).log_prob(innov).sum()
+    else:
+        df_b = df[:, None, None]
+        expected = dist.StudentT(df_b, 0.0, sd * jnp.sqrt((df_b - 2) / df_b)).log_prob(innov).sum()
+    np.testing.assert_allclose(site["fn"].log_prob(innov).sum(), expected, rtol=1e-5)
+
+
+def test_predict_shock_magnitudes_independent_across_variables():
+    """In forecasts, a large shock to one variable does not make a large shock to the other more likely.
+    Under a multivariate t with df = 3, P(|x2| > 3 sd given |x1| > 3 sd) is about 0.25; independently it is
+    about 0.014."""
+    m = SARIX(_two_variable_data(B=1), p=1, theta_pooling='shared', innovation_dist='t',
+              innovation_df_pooling='shared', forecast_horizon=1, **FAST)
+    n = 200_000
+    m.samples = {"theta_sd": jnp.ones((n, 1)), "theta": jnp.zeros((n,) + m.samples["theta"].shape[1:]),
+                 "sigma": jnp.ones((n,) + m.samples["sigma"].shape[1:]),
+                 "innovation_df_excess": jnp.full((n,), 1.0)}
+    pred = m.predict(jax.random.PRNGKey(0))[:, 0, 0, :]
+    assert pred.shape == (n, 2)
+    big1, big2 = np.abs(pred[:, 0]) > 3, np.abs(pred[:, 1]) > 3
+    assert big1.sum() > 1000
+    assert big2[big1].mean() < 2 * big2.mean() + 0.01
 
 
 @pytest.mark.parametrize("prior_scale", [1.0, 10.0, 100.0])
