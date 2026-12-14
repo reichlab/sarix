@@ -2173,6 +2173,13 @@ def test_partial_pooling_only_valid_for_intercept(pooling_arg):
         SARIX(xy, **{pooling_arg: 'partial'}, num_warmup=5, num_samples=5)
 
 
+@pytest.mark.parametrize("batch_shape", [(), (1,)])
+def test_partial_intercept_pooling_needs_more_than_one_batch(batch_shape):
+    xy = np.random.randn(*batch_shape, 20, 2) + 10
+    with pytest.raises(ValueError, match="intercept_pooling='partial' needs more than one batch"):
+        SARIX(xy, p=1, include_intercept=True, intercept_pooling='partial', num_warmup=5, num_samples=5)
+
+
 def test_analytical_partial_intercept_recovers_nonzero_mean():
     """Test that with p=0, d=0, partial pooling learns a non-zero shared mean and
     shrinks intercepts toward it rather than toward 0"""
