@@ -983,18 +983,19 @@ class SARIX():
                           f"{'; '.join(unobserved)}")
 
 
-    def _calendar_offsets(self, effect, n_sample_dims):
+    def _calendar_offsets(self, effect, n_sample_dims, start=None, stop=None):
         """
         Map sampled calendar effects to time points.
 
         effect has shape sample_shape + self.calendar_batch_shape + (n_adjusted, K),
         with n_sample_dims leading sample dimensions, where
-        n_adjusted = len(self.calendar_variables). Returns eta at every time
-        point for each variable with calendar effects (0 where the label is 0),
-        with shape sample_shape + batch_shape + (T + forecast_horizon, n_adjusted).
+        n_adjusted = len(self.calendar_variables). Returns eta at time points
+        start, ..., stop - 1 of 0, ..., T + forecast_horizon - 1 (all of them by
+        default) for each variable with calendar effects (0 where the label is 0),
+        with shape sample_shape + batch_shape + (n_times, n_adjusted).
         """
         sample_shape = effect.shape[:n_sample_dims]
-        labels = self.calendar_labels[..., self.calendar_variables]  # batch_shape + (T + h, n_adjusted)
+        labels = self.calendar_labels[..., start:stop, self.calendar_variables]  # batch_shape + (n_times, n_adjusted)
         batch_shape = labels.shape[:-2]
         if self.calendar_pooling == 'shared':
             # no batch dimensions in effect; insert size-1 ones so it broadcasts over batches
@@ -1006,11 +1007,11 @@ class SARIX():
         # dimensions under 'shared' pooling.
         full = jnp.concatenate([jnp.zeros(effect.shape[:-1] + (1,)), effect], axis=-1)
         # take_along_axis needs the same number of dimensions as full; it broadcasts the rest
-        # after swapaxes + reshape, dimensions are broadcastable to sample_shape + batch_shape + (n_adjusted, T + h)
-        labels = jnp.swapaxes(labels, -1, -2)  # batch_shape + (n_adjusted, T + h), to index full's last axis
+        # after swapaxes + reshape, dimensions are broadcastable to sample_shape + batch_shape + (n_adjusted, n_times)
+        labels = jnp.swapaxes(labels, -1, -2)  # batch_shape + (n_adjusted, n_times), to index full's last axis
         labels = labels.reshape((1,) * len(sample_shape) + labels.shape)
         # look up each time point's effect in full: eta[..., j, t] = full[..., j, labels[..., j, t]],
-        # then swap back to time before variable: sample_shape + batch_shape + (T + h, n_adjusted)
+        # then swap back to time before variable: sample_shape + batch_shape + (n_times, n_adjusted)
         return jnp.swapaxes(jnp.take_along_axis(full, labels, axis=-1), -1, -2)
 
 
@@ -1067,15 +1068,16 @@ class SARIX():
         - future_offsets: the effects at the forecast time points, with shape
           (num_samples,) + batch_shape + (forecast_horizon, n_adjusted).
         """
-        offsets = self._calendar_offsets(self.samples['calendar_effect'], 1)
         T = self.xy_transformed.shape[-2]
         n_diff = self.d + self.D * self.season_period
         n_tail = n_diff + self.max_lag
+        # offsets at the last n_tail data time points and the forecast time points
+        offsets = self._calendar_offsets(self.samples['calendar_effect'], 1, start=T - n_tail)
         z_tail = self._calendar_adjust(jnp.asarray(self.xy_transformed[..., T - n_tail:, :]),
-                                       offsets[..., T - n_tail:T, :])
+                                       offsets[..., :n_tail, :])
         lag_source = diff(z_tail, self.d, self.D, self.season_period)
         base = onp.asarray(z_tail[..., n_tail - n_diff:, :])
-        return lag_source, base, offsets[..., T:, :]
+        return lag_source, base, offsets[..., n_tail:, :]
 
 
     def _calendar_model_data(self):
@@ -1106,7 +1108,7 @@ class SARIX():
                 dist.Normal(loc=jnp.zeros(effect_shape), scale=effect_sd)
             )
         T = self.xy_transformed.shape[-2]
-        offsets = self._calendar_offsets(effect, 0)[..., :T, :]
+        offsets = self._calendar_offsets(effect, 0, stop=T)
         z = self._calendar_adjust(jnp.asarray(self.xy_transformed), offsets)
 
         # Jacobian of the calendar adjustment. The AR likelihood below is written for z, the
