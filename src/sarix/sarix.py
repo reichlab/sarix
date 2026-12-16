@@ -474,11 +474,13 @@ class SARIX():
         to 2).
 
     innovation_df_prior_scale : float, default=10.0
-        Sets the prior on the degrees of freedom. innovation_df - 2 has a
-        log-normal prior, log(innovation_df - 2) ~ Normal(m, s), so df > 2 and
+        Sets the prior on the degrees of freedom. We use a lognormal approximation
+        to the Gamma(shape 2, scale innovation_df_prior_scale) of Juárez and Steel
+        (2010; see Notes), truncted to df > 2.
+        Specifically, innovation_df - 2 has a log-normal prior,
+        log(innovation_df - 2) ~ Normal(m, s), so df > 2 and
         the innovation variance is finite. The parameters m and s are chosen to
-        approximate the prior of Juárez and Steel (2010; see Notes),
-        Gamma(shape 2, scale innovation_df_prior_scale) truncated to df > 2.
+        approximate the Juárez and Steel prior.
         That is, m and s are the mean and standard deviation of log(df - 2)
         under that truncated Gamma. `innovation_df_prior_scale` is the Gamma's
         scale. It mainly moves m. With the default, m is
