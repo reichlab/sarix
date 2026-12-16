@@ -373,24 +373,9 @@ class SARIX():
         differencing: with d=0 it is a level, and with d=1 it is a drift.
 
     sigma_level : bool, default=False
-        Whether the innovation standard deviation depends on the previous
-        value of the series. Each variable's standard deviation at time t is
-        sigma * g(x), with x = y[t-1] - sigma_level_center.
-        Here y is the series on the modeled scale, with calendar effects
-        divided out if there are any.
-        sigma_level_center is the mean of the observed series on the modeled
-        scale over the time points of xy, for each batch and variable. It is
-        taken before any calendar adjustment on purpose: the calendar effects
-        are sampled, and this keeps the center fixed.
-        g(x) = softplus(a + b * x) / softplus(a), where b = sigma_level_coef
-        and a = sigma_level_offset is a learned offset per variable, so
-        g(0) = 1 and sigma is the standard deviation at a typical level of
-        the series. For large a + b * x, g grows linearly in x, so the
-        standard deviation is about proportional to x's distance from -a / b,
-        that is the level's distance from sigma_level_center - a / b. For very
-        negative a, g is close to exp(b * x) near the center.
-        Requires d=0, D=0 and at least one autoregressive lag (p > 0 or
-        P > 0). See Notes.
+        Whether each variable's innovation standard deviation depends on
+        that variable's previous value on the modeled scale. Requires d=0,
+        D=0 and at least one autoregressive lag (p > 0 or P > 0). See Notes.
 
     **Pooling**
 
@@ -451,21 +436,15 @@ class SARIX():
     sigma_level_pooling : {'unshared', 'shared', 'partial'}, required if sigma_level
         How to share the coefficients of the level-dependent innovation
         standard deviation (sigma_level_coef, one per variable) across batches.
-        - 'unshared': Separate coefficients per batch/location, each with prior
-          Normal(0, sigma_level_prior_scale)
-        - 'shared': Single set of coefficients shared across all batches, with
-          the same prior
+        - 'unshared': Separate coefficients per batch/location
+        - 'shared': Single set of coefficients shared across all batches
         - 'partial': Separate coefficients per batch/location, shrunk toward a
-          learned common value: sigma_level_coef = sigma_level_mu +
-          sigma_level_sd * sigma_level_decentered with sigma_level_decentered ~
-          Normal(0, 1) (non-centered), sigma_level_mu ~
-          Normal(0, sigma_level_prior_scale) and sigma_level_sd /
-          sigma_level_prior_scale ~ HalfCauchy(sigma_level_sd_prior_scale),
-          each per variable. Needs more than one batch.
-        For how the coefficients are sampled, see Notes. sigma_level_offset is
-        always shared across batches, whatever the pooling.
+          learned common value. Needs more than one batch.
         Required when sigma_level is True, must be None otherwise. The
         deprecated alias 'none' is not accepted.
+        sigma_level_offset sets only the shape of the level effect, which one
+        batch's data identify poorly, so it is always shared across batches,
+        whatever the pooling. See Notes for the priors.
 
     **Prior scales**
 
@@ -519,36 +498,21 @@ class SARIX():
         this prior scale should be chosen on that scale.
 
     sigma_level_prior_scale : float or array_like, optional
-        Scale of the Normal(0, sigma_level_prior_scale) prior on
-        sigma_level_coef ('unshared' and 'shared' pooling) or on its common
-        value sigma_level_mu ('partial'). May be a scalar or have shape
-        (n_x + 1,) for a separate scale per variable. The coefficient is per
-        unit of the series on the modeled scale, so a suitable scale depends
-        on that scale's units. If None (the default), it is set from the
-        data: for each variable, 1 / sd of the observed series on the modeled
-        scale about sigma_level_center, across all batches and time points.
-        A coefficient of one prior standard deviation then multiplies the
-        innovation standard deviation, at one data standard deviation above
-        the center, by softplus(a + 1) / softplus(a): about 1.9 at a = 0,
-        1.4 at a = 2 and 2.5 at a = -2, approaching e for very negative a.
-        The resolved value is stored in the `sigma_level_prior_scale`
-        attribute.
+        Scale of the normal prior on sigma_level_coef, or on its common value
+        sigma_level_mu with 'partial' pooling. May be a scalar or have shape
+        (n_x + 1,) for a separate scale per variable. If None (the default),
+        it is set from the data (see Notes). The resolved value is stored in
+        the `sigma_level_prior_scale` attribute.
 
     sigma_level_sd_prior_scale : float, default=1.0
         Scale of the HalfCauchy prior on the spread of sigma_level_coef across
-        batches, in units of sigma_level_prior_scale: the prior on
-        sigma_level_sd is sigma_level_prior_scale times
-        HalfCauchy(sigma_level_sd_prior_scale), per variable. With the
-        default 1.0, the prior median of sigma_level_sd equals
-        sigma_level_prior_scale.
-        Only used when sigma_level_pooling='partial'.
+        batches, in units of sigma_level_prior_scale. With the default 1.0,
+        the prior median of the spread equals sigma_level_prior_scale. Only
+        used when sigma_level_pooling='partial'. See Notes.
 
     sigma_level_offset_prior_scale : float, default=2.0
-        Scale of the Normal(0, sigma_level_offset_prior_scale) prior on
-        sigma_level_offset, one per variable and shared across batches. Only
-        used when sigma_level is True. The offset sets only the shape of g,
-        which one batch's data identify poorly, so it is not pooled like the
-        coefficients.
+        Scale of the normal prior on sigma_level_offset. Only used when
+        sigma_level is True. See Notes.
 
     **Innovation distribution**
 
@@ -676,52 +640,48 @@ class SARIX():
 
     **Level-dependent innovation scale:**
     With sigma_level=True, the innovation standard deviation of variable j at
-    time t is sigma_j * g(y_j[t-1] - c_j), where c_j is sigma_level_center,
-    g(x) = softplus(a_j + b_j * x) / softplus(a_j), b_j = sigma_level_coef_j
-    and a_j = sigma_level_offset_j. sigma_j remains the innovation standard
-    deviation at the center, for both normal and t innovations. For a series
-    whose variability grows with its level more than the transformation
-    allows for, sigma_level_coef > 0. Both the likelihood and the forecasts
-    use this scale; in forecasts, y[t-1] is the previous simulated value, so
-    forecasts that rise widen faster.
+    time t is
 
-    g grows at most linearly. For large levels the standard deviation is then
-    about k * (y[t-1] - L), with L = c - a / b and k = sigma * b /
-    softplus(a), so each forecast step multiplies a path's distance from L by
-    a random factor whose spread does not depend on the level. On a
-    power-transformed scale this is like a further log transformation,
-    log(y - L): a standard deviation proportional to y - L is a constant
-    standard deviation of log(y - L), to first order.
-    sigma_level_offset is sampled directly (it is unitless) with a
-    Normal(0, sigma_level_offset_prior_scale) prior; the samples hold
-    'sigma_level_offset' with shape (num_samples, n_x + 1). When
-    sigma_level_coef is near 0, the data say little about
-    sigma_level_offset.
+        sigma_j * g(y_j[t-1] - c_j),
+        g(x) = softplus(a_j + b_j * x) / softplus(a_j),
 
-    The feedback can still make a few forecast paths non-finite, for example
-    with a poorly converged fit or a very large coefficient. A path that is
-    finite on the modeled scale can also overflow when the transformation is
-    undone (exp with transform='log'). Quantiles taken over such paths may be
-    inf or NaN, and the forecasts are not capped. predict warns with the
-    number of paths that are non-finite on the modeled scale, and fitting
-    also warns with the number of paths that are finite on the modeled scale
-    but not on the original scale (`predictions`).
+    where b_j = sigma_level_coef_j, a_j = sigma_level_offset_j and
+    c_j = sigma_level_center_j. y is on the modeled scale with any calendar
+    effects divided out. c_j is taken before that adjustment, so it stays
+    fixed. Since g(0) = 1, sigma_j is the standard deviation at the center.
+    Expect b_j > 0 (it is not constrained) when variability grows with the
+    level more than the transformation allows for. In forecasts, y[t-1] is
+    the previous simulated value, so rising forecasts widen faster.
+    d=0 and D=0 are required so that y[t-1] is a level. p > 0 or P > 0 is
+    required so that y[t-1] exists where the likelihood starts.
 
-    The coefficients are sampled in standardized units, so that NUTS works
-    whatever the units of the series: with s = sigma_level_prior_scale,
-    sigma_level_coef = s * sigma_level_coef_z with sigma_level_coef_z ~
-    Normal(0, 1) ('unshared' and 'shared'), or sigma_level_coef = s *
-    (sigma_level_mu_z + sigma_level_sd_z * sigma_level_decentered) with
-    sigma_level_mu_z ~ Normal(0, 1), sigma_level_sd_z ~
-    HalfCauchy(sigma_level_sd_prior_scale) and sigma_level_decentered ~
-    Normal(0, 1) ('partial'). The samples hold 'sigma_level_coef' with shape
-    (num_samples,) + batch_shape + (n_x + 1,) ('unshared' or 'partial') or
-    (num_samples, n_x + 1) ('shared'), and the standardized sites:
-    'sigma_level_coef_z' ('unshared' or 'shared'), or 'sigma_level_mu_z',
-    'sigma_level_sd_z' and 'sigma_level_decentered' ('partial'). With
-    'partial' they also hold 'sigma_level_mu' = s * sigma_level_mu_z and
-    'sigma_level_sd' = s * sigma_level_sd_z, with shape (num_samples, n_x + 1),
-    in the units of the coefficients.
+    When a and a + b * x are both well below 0, g is close to exp(b * x). g
+    grows at most linearly: for large a + b * x the standard deviation is
+    about k * (y[t-1] - L), with L = c - a / b and k = sigma * b / softplus(a).
+
+    Priors, with s = sigma_level_prior_scale:
+    - 'unshared' and 'shared': sigma_level_coef ~ Normal(0, s).
+    - 'partial': sigma_level_coef = sigma_level_mu + sigma_level_sd *
+      sigma_level_decentered, with sigma_level_mu ~ Normal(0, s) and
+      sigma_level_sd ~ s * HalfCauchy(sigma_level_sd_prior_scale) per
+      variable, and sigma_level_decentered ~ Normal(0, 1).
+    - sigma_level_offset ~ Normal(0, sigma_level_offset_prior_scale). The
+      data say little about it when b is near 0.
+    The default s is 1 / the within-batch sd of each variable on the modeled
+    scale (deviations from each batch's c, pooled). Then b = s multiplies the
+    standard deviation one within-batch sd above the center by
+    softplus(a + 1) / softplus(a): about 1.9 at a = 0, 1.4 at a = 2 and 2.5
+    at a = -2, and at most e.
+
+    So that NUTS works whatever the units, sigma_level_coef (with 'partial',
+    sigma_level_mu and sigma_level_sd) is sampled as a standardized '_z' site
+    times s. The samples hold those sites, 'sigma_level_coef',
+    'sigma_level_offset' and, with 'partial', 'sigma_level_decentered'.
+
+    The feedback from y[t-1] to the scale can make a few forecast paths
+    non-finite, or overflow when the transformation is undone. Forecasts are
+    not capped, so quantiles may be inf or NaN. Fitting and predict warn with
+    the number of such paths.
 
     **Prior on the degrees of freedom of t innovations:**
     The default prior, described under innovation_df_prior_scale, is a
