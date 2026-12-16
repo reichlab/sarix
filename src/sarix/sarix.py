@@ -1055,8 +1055,7 @@ class SARIX():
         if self.sigma_level:
             self.sigma_level_center = onp.mean(self.xy_transformed, axis=-2)
             if self.sigma_level_prior_scale is None:
-                self.sigma_level_prior_scale = self._default_sigma_level_prior_scale(
-                    self.xy_transformed, self.sigma_level_center)
+                self.sigma_level_prior_scale = self._default_sigma_level_prior_scale(self.xy_transformed)
 
         # set a data-based scale for the intercept_mu prior if not provided;
         # this uses the modeled scale, where the intercept is applied
@@ -1141,28 +1140,25 @@ class SARIX():
 
 
     @staticmethod
-    def _default_sigma_level_prior_scale(xy, center):
+    def _default_sigma_level_prior_scale(xy):
         """
         Data-based scale for the prior on the level coefficients: for each
-        variable, 1 / sd of xy (on the modeled scale) about center, across all
-        batches and time points.
+        variable, 1 / within-batch sd of xy (on the modeled scale), that is
+        the square root of the mean over batches of each batch's variance
+        about its own mean.
 
         Parameters
         ----------
         xy : ndarray
             Data on the modeled scale, with shape batch_shape + (T, n_x + 1)
-        center : ndarray
-            Centre of each batch and variable, with shape
-            batch_shape + (n_x + 1,)
 
         Returns
         -------
         ndarray of shape (n_x + 1,). Variables that are constant within each
         batch get a scale of 1.0, since 1 / 0 is not a valid prior scale.
         """
-        n_vars = xy.shape[-1]
-        dev = (xy - onp.expand_dims(center, -2)).reshape(-1, n_vars)
-        sd = onp.sqrt(onp.nanmean(onp.square(dev), axis=0))
+        var = onp.var(xy, axis=-2).reshape(-1, xy.shape[-1])
+        sd = onp.sqrt(var.mean(axis=0))
         return onp.where(sd > 0, 1.0 / onp.where(sd > 0, sd, 1.0), 1.0)
 
 
