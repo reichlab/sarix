@@ -8,6 +8,7 @@ import numpy as np
 import numpyro.distributions as dist
 import pytest
 from numpyro import handlers
+from numpyro.infer import Predictive
 
 from sarix.sarix import SARIX
 
@@ -52,17 +53,11 @@ def _factor(coef, x):
         (dict(sigma_level=True, sigma_level_pooling='shared', sigma_level_prior_scale=0.0), "must be positive"),
         (dict(sigma_level=True, sigma_level_pooling='shared', sigma_level_prior_scale=np.nan), "must be positive"),
         (dict(sigma_level=True, sigma_level_pooling='shared', sigma_level_prior_scale=np.inf), "must be positive"),
-        (dict(sigma_level=True, sigma_level_pooling='partial', sigma_level_sd_prior_scale=None),
-         "sigma_level_sd_prior_scale must be a positive"),
-        (dict(sigma_level=True, sigma_level_pooling='partial', sigma_level_sd_prior_scale=np.nan),
-         "sigma_level_sd_prior_scale must be a positive"),
         (dict(sigma_level=True, sigma_level_pooling='shared', sigma_level_prior_scale=[1.0, 2.0]), "must be a scalar"),
         (dict(sigma_level=True, sigma_level_pooling='shared', sigma_level_offset_prior_scale=0.0),
          "sigma_level_offset_prior_scale must be a positive"),
         (dict(sigma_level=True, sigma_level_pooling='shared', sigma_level_offset_prior_scale=[1.0, 2.0]),
          "sigma_level_offset_prior_scale must be a positive, finite scalar"),
-        (dict(sigma_level=True, sigma_level_pooling='partial', sigma_level_sd_prior_scale=[1.0, 2.0]),
-         "sigma_level_sd_prior_scale must be a positive, finite scalar"),
     ],
 )
 def test_validation(kwargs, match):
@@ -78,11 +73,8 @@ def test_partial_pooling_needs_more_than_one_batch():
 
 def test_unused_prior_scales_are_not_validated():
     """The sigma_level prior scales are not checked when they are not used, so None is accepted."""
-    unused = dict(sigma_level_prior_scale=np.nan, sigma_level_sd_prior_scale=None,
-                  sigma_level_offset_prior_scale=None)
+    unused = dict(sigma_level_prior_scale=np.nan, sigma_level_offset_prior_scale=None)
     SARIX(ar1_data(T=30), p=1, **unused, **FAST)
-    SARIX(ar1_data(T=30), p=1, sigma_level=True, sigma_level_pooling='shared',
-          sigma_level_sd_prior_scale=None, **FAST)
 
 
 def test_factor_is_finite_for_very_negative_offset():
@@ -285,22 +277,39 @@ def test_coef_is_scaled_standard_normal(pooling):
                                0.3 * np.asarray(m.samples["sigma_level_coef_z"]), rtol=1e-6)
 
 
-def test_partial_pooling_coef():
-    scale, sd_scale = 0.3, 0.7
-    m = SARIX(ar1_data(B=3, T=30), p=1, theta_pooling='shared', sigma_level=True, sigma_level_pooling='partial',
-              sigma_level_prior_scale=scale, sigma_level_sd_prior_scale=sd_scale, **FAST)
-    dec = jnp.array([[-1.0], [0.0], [2.0]])
-    tr = _trace(m, {"sigma_level_mu_z": jnp.array([0.4]), "sigma_level_sd_z": jnp.array([0.5]),
-                    "sigma_level_decentered": dec})
-    np.testing.assert_allclose(tr["sigma_level_coef"]["value"], scale * (0.4 + 0.5 * dec), rtol=1e-6)
-    np.testing.assert_allclose(tr["sigma_level_mu"]["value"], [scale * 0.4], rtol=1e-6)
-    np.testing.assert_allclose(tr["sigma_level_sd"]["value"], [scale * 0.5], rtol=1e-6)
-    # the spread's prior is in units of the prior scale
-    np.testing.assert_allclose(tr["sigma_level_mu_z"]["fn"].scale, 1.0)
-    np.testing.assert_allclose(tr["sigma_level_sd_z"]["fn"].scale, sd_scale)
-    assert m.samples["sigma_level_coef"].shape == (FAST["num_samples"], 3, 1)
-    assert m.samples["sigma_level_mu"].shape == (FAST["num_samples"], 1)
-    assert m.samples["sigma_level_sd"].shape == (FAST["num_samples"], 1)
+@pytest.fixture(scope="module")
+def partial_model():
+    return SARIX(ar1_data(B=3, T=30), p=1, theta_pooling='shared', sigma_level=True, sigma_level_pooling='partial',
+                 sigma_level_prior_scale=0.3, **FAST)
+
+
+@pytest.mark.parametrize("rho", [0.0, 0.36, 1.0])
+def test_partial_pooling_coef(partial_model, rho):
+    """coef = s * (sqrt(rho) * common + sqrt(1 - rho) * decentered); rho = 1 gives a common coefficient."""
+    dec = np.array([[-1.0], [0.0], [2.0]])
+    tr = _trace(partial_model, {"sigma_level_rho": jnp.array([rho]), "sigma_level_common": jnp.array([0.5]),
+                                "sigma_level_decentered": jnp.array(dec)})
+    expected = 0.3 * (np.sqrt(rho) * 0.5 + np.sqrt(1 - rho) * dec)
+    np.testing.assert_allclose(tr["sigma_level_coef"]["value"], expected, rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(tr["sigma_level_common"]["fn"].scale, 1.0)
+    np.testing.assert_allclose(tr["sigma_level_decentered"]["fn"].scale, 1.0)
+
+
+def test_partial_pooling_sample_shapes(partial_model):
+    assert partial_model.samples["sigma_level_coef"].shape == (FAST["num_samples"], 3, 1)
+    assert partial_model.samples["sigma_level_rho"].shape == (FAST["num_samples"], 1)
+
+
+@pytest.mark.parametrize("pooling", ["unshared", "shared", "partial"])
+def test_prior_predictive_has_same_coef_marginal(pooling):
+    """Predictive samples the prior, and each batch's coefficient is Normal(0, s) under every pooling option."""
+    scale = 0.3
+    m = SARIX(ar1_data(B=3, T=30), p=1, theta_pooling='shared', sigma_level=True, sigma_level_pooling=pooling,
+              sigma_level_prior_scale=scale, **FAST)
+    prior = Predictive(m.model, num_samples=20000, return_sites=["sigma_level_coef"])
+    coef = np.asarray(prior(jax.random.PRNGKey(1), m.xy)["sigma_level_coef"]).reshape(-1)
+    np.testing.assert_allclose(coef.mean(), 0.0, atol=0.01)
+    np.testing.assert_allclose(coef.std(), scale, rtol=0.02)
 
 
 @pytest.mark.parametrize("pooling", ["unshared", "shared", "partial"])

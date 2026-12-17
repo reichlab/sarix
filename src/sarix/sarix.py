@@ -436,10 +436,14 @@ class SARIX():
     sigma_level_pooling : {'unshared', 'shared', 'partial'}, required if sigma_level
         How to share the coefficients of the level-dependent innovation
         standard deviation (sigma_level_coef, one per variable) across batches.
+        Each batch's coefficient has the same Normal(0, s) prior under every
+        option (see sigma_level_prior_scale); the options differ only in how
+        the batches' coefficients are related.
         - 'unshared': Separate coefficients per batch/location
         - 'shared': Single set of coefficients shared across all batches
-        - 'partial': Separate coefficients per batch/location, shrunk toward a
-          learned common value. Needs more than one batch.
+        - 'partial': Separate coefficients per batch/location, correlated
+          across batches through a learned common component. Needs more than
+          one batch.
         Required when sigma_level is True, must be None otherwise. The
         deprecated alias 'none' is not accepted.
         sigma_level_offset sets only the shape of the level effect, which one
@@ -498,17 +502,10 @@ class SARIX():
         this prior scale should be chosen on that scale.
 
     sigma_level_prior_scale : float or array_like, optional
-        Scale of the normal prior on sigma_level_coef, or on its common value
-        sigma_level_mu with 'partial' pooling. May be a scalar or have shape
-        (n_x + 1,) for a separate scale per variable. If None (the default),
-        it is set from the data (see Notes). The resolved value is stored in
-        the `sigma_level_prior_scale` attribute.
-
-    sigma_level_sd_prior_scale : float, default=1.0
-        Scale of the HalfCauchy prior on the spread of sigma_level_coef across
-        batches, in units of sigma_level_prior_scale. With the default 1.0,
-        the prior median of the spread equals sigma_level_prior_scale. Only
-        used when sigma_level_pooling='partial'. See Notes.
+        Scale of the normal prior on sigma_level_coef. May be a scalar or
+        have shape (n_x + 1,) for a separate scale per variable. If None
+        (the default), it is set from the data (see Notes). The resolved
+        value is stored in the `sigma_level_prior_scale` attribute.
 
     sigma_level_offset_prior_scale : float, default=2.0
         Scale of the normal prior on sigma_level_offset. Only used when
@@ -541,9 +538,9 @@ class SARIX():
           sqrt(1 - innovation_df_rho) * innovation_df_decentered), where
           innovation_df_common (one value) and innovation_df_decentered (one
           per batch) are Normal(0, 1). The share of the prior variance common
-          to all batches, innovation_df_rho ~ Uniform(0, 1), is learned. In
-          the prior, rho = 0 gives the structure of 'unshared' and rho = 1
-          that of 'shared'. Needs more than one batch.
+          to all batches, innovation_df_rho ~ Uniform(0, 1), is learned. With
+          rho = 0 the batches' df are independent, as with 'unshared'; with
+          rho = 1 they are equal, as with 'shared'. Needs more than one batch.
         Required when innovation_dist='t', must be None otherwise. The samples
         hold innovation_df and innovation_df_excess = innovation_df - 2 (used
         for computation, as it keeps its precision when innovation_df is close
@@ -639,46 +636,60 @@ class SARIX():
     includes them.
 
     **Level-dependent innovation scale:**
-    With sigma_level=True, the innovation standard deviation of variable j at
-    time t is
+    With sigma_level=True, the innovation standard deviation of variable j
+    (target or covariate) at time t is
 
-        sigma_j * g(y_j[t-1] - c_j),
-        g(x) = softplus(a_j + b_j * x) / softplus(a_j),
+        sigma_j * softplus(a_j + b_j * (w_j[t-1] - c_j)) / softplus(a_j),
 
-    where b_j = sigma_level_coef_j, a_j = sigma_level_offset_j and
-    c_j = sigma_level_center_j. y is on the modeled scale with any calendar
-    effects divided out. c_j is taken before that adjustment, so it stays
-    fixed. Since g(0) = 1, sigma_j is the standard deviation at the center.
-    Expect b_j > 0 (it is not constrained) when variability grows with the
-    level more than the transformation allows for. In forecasts, y[t-1] is
-    the previous simulated value, so rising forecasts widen faster.
-    d=0 and D=0 are required so that y[t-1] is a level. p > 0 or P > 0 is
-    required so that y[t-1] exists where the likelihood starts.
+    where:
+    - w_j[t-1] is variable j at time t-1 on the modeled scale, with any calendar
+      effects divided out;
+    - c_j = sigma_level_center_j is the mean of variable j over the observed
+      time points of its batch, on the modeled scale. It is computed from
+      the data before the calendar adjustment, so it is a constant rather
+      than depending on the sampled calendar effects;
+    - b_j = sigma_level_coef_j and a_j = sigma_level_offset_j.
+    At w_j[t-1] = c_j, the ratio of softplus terms is 1, so sigma_j is the
+    standard deviation at the center.
+    b_j is not constrained, but expect b_j > 0 when variability grows with the
+    level more than the transformation allows for. In multi-step forecasts,
+    w[t-1] is the previous simulated value, so rising forecasts widen faster.
+    d=0 and D=0 are required so that w[t-1] is a level. p > 0 or P > 0 is
+    required so that w[t-1] exists where the likelihood starts.
 
-    When a and a + b * x are both well below 0, g is close to exp(b * x). g
-    grows at most linearly: for large a + b * x the standard deviation is
-    about k * (y[t-1] - L), with L = c - a / b and k = sigma * b / softplus(a).
+    When a_j and a_j + b_j * (w_j[t-1] - c_j) are both well below 0, the
+    ratio is close to exp(b_j * (w_j[t-1] - c_j)). It grows at most linearly:
+    when a_j + b_j * (w_j[t-1] - c_j) is large, the standard deviation is
+    about k_j * (w_j[t-1] - L_j), with L_j = c_j - a_j / b_j and
+    k_j = sigma_j * b_j / softplus(a_j).
 
     Priors, with s = sigma_level_prior_scale:
-    - 'unshared' and 'shared': sigma_level_coef ~ Normal(0, s).
-    - 'partial': sigma_level_coef = sigma_level_mu + sigma_level_sd *
-      sigma_level_decentered, with sigma_level_mu ~ Normal(0, s) and
-      sigma_level_sd ~ s * HalfCauchy(sigma_level_sd_prior_scale) per
-      variable, and sigma_level_decentered ~ Normal(0, 1).
+    - sigma_level_coef ~ Normal(0, s) for each batch, under every pooling
+      option. With 'partial', sigma_level_coef = s * (sqrt(sigma_level_rho)
+      * sigma_level_common + sqrt(1 - sigma_level_rho) *
+      sigma_level_decentered), where sigma_level_common (one per variable)
+      and sigma_level_decentered (one per batch and variable) are
+      Normal(0, 1). The share of the prior variance common to all batches,
+      sigma_level_rho ~ Uniform(0, 1) per variable, is learned. With
+      rho = 0 the batches' coefficients are independent, as with
+      'unshared'; with rho = 1 they are equal, as with 'shared'.
     - sigma_level_offset ~ Normal(0, sigma_level_offset_prior_scale). The
       data say little about it when b is near 0.
-    The default s is 1 / the within-batch sd of each variable on the modeled
-    scale (deviations from each batch's c, pooled). Then b = s multiplies the
-    standard deviation one within-batch sd above the center by
-    softplus(a + 1) / softplus(a): about 1.9 at a = 0, 1.4 at a = 2 and 2.5
-    at a = -2, and at most e.
+    By default, s = 1 / sd_j for variable j, where sd_j is the within-batch
+    standard deviation of variable j on the modeled scale. The prior on
+    b_j * (w_j[t-1] - c_j) then does not depend on the units of w.
+    To see what this prior allows, take a coefficient one prior sd above 0
+    (b_j = s) and a previous value one sd_j above the center
+    (w_j[t-1] = c_j + sd_j). Then b_j * (w_j[t-1] - c_j) = 1, and the
+    innovation sd is sigma_j * softplus(a_j + 1) / softplus(a_j). That is
+    about 1.9 * sigma_j at a_j = 0, 1.4 * sigma_j at a_j = 2 and
+    2.5 * sigma_j at a_j = -2. Whatever a_j, it is less than e * sigma_j.
 
-    So that NUTS works whatever the units, sigma_level_coef (with 'partial',
-    sigma_level_mu and sigma_level_sd) is sampled as a standardized '_z' site
-    times s. The samples hold those sites, 'sigma_level_coef',
-    'sigma_level_offset' and, with 'partial', 'sigma_level_decentered'.
+    The samples hold 'sigma_level_coef' and 'sigma_level_offset', and with
+    'partial' also 'sigma_level_rho'. The other sigma_level sites hold
+    standardized values used for sampling.
 
-    The feedback from y[t-1] to the scale can make a few forecast paths
+    The feedback from w[t-1] to the scale can make a few forecast paths
     non-finite, or overflow when the transformation is undone. Forecasts are
     not capped, so quantiles may be inf or NaN. Fitting and predict warn with
     the number of such paths.
@@ -758,7 +769,6 @@ class SARIX():
                  calendar_effect_sd_prior_scale=1.0,
                  calendar_effect_mu_prior_scale=1.0,
                  sigma_level_prior_scale=None,
-                 sigma_level_sd_prior_scale=1.0,
                  sigma_level_offset_prior_scale=2.0,
                  # innovation distribution
                  innovation_dist='normal',
@@ -852,15 +862,12 @@ class SARIX():
                                                     xy.shape[-1])
             if not _all_positive(sigma_level_prior_scale):
                 raise ValueError("sigma_level_prior_scale must be positive and finite")
-        if sigma_level_pooling == 'partial' and not _positive_scalar(sigma_level_sd_prior_scale):
-            raise ValueError("sigma_level_sd_prior_scale must be a positive, finite scalar")
         if sigma_level and not _positive_scalar(sigma_level_offset_prior_scale):
             raise ValueError("sigma_level_offset_prior_scale must be a positive, finite scalar")
         self.sigma_level = bool(sigma_level)
         self.sigma_level_offset_prior_scale = sigma_level_offset_prior_scale
         self.sigma_level_pooling = sigma_level_pooling
         self.sigma_level_prior_scale = sigma_level_prior_scale
-        self.sigma_level_sd_prior_scale = sigma_level_sd_prior_scale
 
         # Validate Fourier parameters
         if fourier_K > 0 and day_of_year is None:
@@ -1676,21 +1683,18 @@ class SARIX():
         """
         Sample the coefficients of the level-dependent innovation scale, with
         shape sigma_level_batch_shape + (n_x + 1,), in standardized units
-        (see the class Notes). The coefficients, and with 'partial'
-        sigma_level_mu and sigma_level_sd, are recorded as deterministic
-        sites in coefficient units.
+        (see the class Notes). The coefficients are recorded as a
+        deterministic site in coefficient units.
         """
         n_vars = self.n_x + 1
         shape = self.sigma_level_batch_shape + (n_vars,)
         scale = jnp.asarray(self.sigma_level_prior_scale)
         if self.sigma_level_pooling == 'partial':
-            mu_z = numpyro.sample("sigma_level_mu_z", dist.Normal(jnp.zeros(n_vars), 1.0))
-            sd_z = numpyro.sample("sigma_level_sd_z",
-                                  dist.HalfCauchy(self.sigma_level_sd_prior_scale * jnp.ones(n_vars)))
+            rho = numpyro.sample("sigma_level_rho", dist.Uniform(jnp.zeros(n_vars), 1.0))
+            common = numpyro.sample("sigma_level_common", dist.Normal(jnp.zeros(n_vars), 1.0))
             decentered = numpyro.sample("sigma_level_decentered", dist.Normal(jnp.zeros(shape), 1.0))
-            numpyro.deterministic("sigma_level_mu", scale * mu_z)
-            numpyro.deterministic("sigma_level_sd", scale * sd_z)
-            return numpyro.deterministic("sigma_level_coef", scale * (mu_z + sd_z * decentered))
+            z = jnp.sqrt(rho) * common + jnp.sqrt(1.0 - rho) * decentered
+            return numpyro.deterministic("sigma_level_coef", scale * z)
         else:
             z = numpyro.sample("sigma_level_coef_z", dist.Normal(jnp.zeros(shape), 1.0))
             return numpyro.deterministic("sigma_level_coef", scale * z)
