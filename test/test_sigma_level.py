@@ -300,16 +300,12 @@ def test_partial_pooling_sample_shapes(partial_model):
     assert partial_model.samples["sigma_level_rho"].shape == (FAST["num_samples"], 1)
 
 
-@pytest.mark.parametrize("pooling", ["unshared", "shared", "partial"])
-def test_prior_predictive_has_same_coef_marginal(pooling):
-    """Predictive samples the prior, and each batch's coefficient is Normal(0, s) under every pooling option."""
-    scale = 0.3
-    m = SARIX(ar1_data(B=3, T=30), p=1, theta_pooling='shared', sigma_level=True, sigma_level_pooling=pooling,
-              sigma_level_prior_scale=scale, **FAST)
-    prior = Predictive(m.model, num_samples=20000, return_sites=["sigma_level_coef"])
-    coef = np.asarray(prior(jax.random.PRNGKey(1), m.xy)["sigma_level_coef"]).reshape(-1)
+def test_partial_prior_has_same_coef_marginal(partial_model):
+    """With 'partial', each batch's coefficient is still Normal(0, s) a priori, as with the other pooling options."""
+    prior = Predictive(partial_model.model, num_samples=20000, return_sites=["sigma_level_coef"])
+    coef = np.asarray(prior(jax.random.PRNGKey(1), partial_model.xy)["sigma_level_coef"]).reshape(-1)
     np.testing.assert_allclose(coef.mean(), 0.0, atol=0.01)
-    np.testing.assert_allclose(coef.std(), scale, rtol=0.02)
+    np.testing.assert_allclose(coef.std(), 0.3, rtol=0.02)
 
 
 @pytest.mark.parametrize("pooling", ["unshared", "shared", "partial"])

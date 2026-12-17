@@ -379,9 +379,9 @@ class SARIX():
 
     **Pooling**
 
-    For all pooling arguments except innovation_df_pooling, the deprecated
-    value 'none' is accepted as an alias for 'unshared' and emits a
-    FutureWarning.
+    For all pooling arguments except innovation_df_pooling and
+    sigma_level_pooling, the deprecated value 'none' is accepted as an
+    alias for 'unshared' and emits a FutureWarning.
 
     theta_pooling : {'unshared', 'shared'}, default='unshared'
         How to share AR coefficients across batches.
@@ -436,19 +436,17 @@ class SARIX():
     sigma_level_pooling : {'unshared', 'shared', 'partial'}, required if sigma_level
         How to share the coefficients of the level-dependent innovation
         standard deviation (sigma_level_coef, one per variable) across batches.
-        Each batch's coefficient has the same Normal(0, s) prior under every
-        option (see sigma_level_prior_scale); the options differ only in how
-        the batches' coefficients are related.
         - 'unshared': Separate coefficients per batch/location
         - 'shared': Single set of coefficients shared across all batches
         - 'partial': Separate coefficients per batch/location, correlated
-          across batches through a learned common component. Needs more than
-          one batch.
-        Required when sigma_level is True, must be None otherwise. The
-        deprecated alias 'none' is not accepted.
+          across batches through a learned common component. The share of
+          the prior variance common to all batches is sigma_level_rho.
+          Needs more than one batch.
+        See Notes for the priors. Required when sigma_level is True, must be
+        None otherwise. The deprecated alias 'none' is not accepted.
         sigma_level_offset sets only the shape of the level effect, which one
         batch's data identify poorly, so it is always shared across batches,
-        whatever the pooling. See Notes for the priors.
+        whatever the pooling.
 
     **Prior scales**
 
@@ -644,8 +642,8 @@ class SARIX():
     where:
     - w_j[t-1] is variable j at time t-1 on the modeled scale, with any calendar
       effects divided out;
-    - c_j = sigma_level_center_j is the mean of variable j over the observed
-      time points of its batch, on the modeled scale. It is computed from
+    - c_j = sigma_level_center_j is the mean of variable j over the time
+      points of xy in its batch, on the modeled scale. It is computed from
       the data before the calendar adjustment, so it is a constant rather
       than depending on the sampled calendar effects;
     - b_j = sigma_level_coef_j and a_j = sigma_level_offset_j.
@@ -675,8 +673,10 @@ class SARIX():
       'unshared'; with rho = 1 they are equal, as with 'shared'.
     - sigma_level_offset ~ Normal(0, sigma_level_offset_prior_scale). The
       data say little about it when b is near 0.
-    By default, s = 1 / sd_j for variable j, where sd_j is the within-batch
-    standard deviation of variable j on the modeled scale. The prior on
+    By default, s = 1 / sd_j for variable j, where sd_j is the computed by
+    computing the variance of variable j on the modeled scalefor each batch,
+    averaging across batches, and then taking the square root. This gives one
+    value per variable, shared by all batches. If sd_j is 0, s = 1. The prior on
     b_j * (w_j[t-1] - c_j) then does not depend on the units of w.
     To see what this prior allows, take a coefficient one prior sd above 0
     (b_j = s) and a previous value one sd_j above the center
@@ -686,8 +686,9 @@ class SARIX():
     2.5 * sigma_j at a_j = -2. Whatever a_j, it is less than e * sigma_j.
 
     The samples hold 'sigma_level_coef' and 'sigma_level_offset', and with
-    'partial' also 'sigma_level_rho'. The other sigma_level sites hold
-    standardized values used for sampling.
+    'partial' also 'sigma_level_rho'. They also hold the standardized sites
+    used for sampling: 'sigma_level_coef_z' ('unshared', 'shared') or
+    'sigma_level_common' and 'sigma_level_decentered' ('partial').
 
     The feedback from w[t-1] to the scale can make a few forecast paths
     non-finite, or overflow when the transformation is undone. Forecasts are
@@ -1682,9 +1683,9 @@ class SARIX():
     def _sample_sigma_level_coef(self):
         """
         Sample the coefficients of the level-dependent innovation scale, with
-        shape sigma_level_batch_shape + (n_x + 1,), in standardized units
-        (see the class Notes). The coefficients are recorded as a
-        deterministic site in coefficient units.
+        shape sigma_level_batch_shape + (n_x + 1,). They are sampled in
+        standardized units (see the class Notes) and returned, and recorded
+        as a deterministic site, in coefficient units.
         """
         n_vars = self.n_x + 1
         shape = self.sigma_level_batch_shape + (n_vars,)
