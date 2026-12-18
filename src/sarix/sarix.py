@@ -162,6 +162,47 @@ def _per_variable(value, name, n_vars):
     return value
 
 
+def _all_positive(value):
+    """
+    Whether value (a scalar or array) is positive and finite everywhere. None
+    and non-numeric values give False.
+    """
+    try:
+        value = onp.asarray(value, dtype=float)
+    except (TypeError, ValueError):
+        return False
+    return bool(onp.all(onp.isfinite(value) & (value > 0)))
+
+
+def _positive_scalar(value):
+    """
+    Whether value is a positive, finite scalar. Arrays, None and non-numeric
+    values give False.
+    """
+    try:
+        return onp.ndim(value) == 0 and 0 < float(value) < onp.inf
+    except (TypeError, ValueError):
+        return False
+
+
+def _log_softplus(u):
+    """
+    log(softplus(u)), also for very negative u, where softplus(u) underflows
+    to 0 but log(softplus(u)) is about u.
+    """
+    # the inner maximum keeps the unused branch (and its gradient) finite
+    return jnp.where(u < -20.0, u, jnp.log(jax.nn.softplus(jnp.maximum(u, -20.0))))
+
+
+def _non_finite_paths(pred):
+    """
+    Return a boolean array, with the shape of pred without its last two axes
+    (horizon and variable), that is True for forecast paths with any
+    non-finite value.
+    """
+    return ~onp.isfinite(pred).all(axis=(-2, -1))
+
+
 def _log_df_excess_moments(df_prior_scale):
     """
     Mean and standard deviation of log(df - 2) when df has the Gamma
@@ -331,11 +372,16 @@ class SARIX():
         is applied on the modeled scale, i.e. after transformation and
         differencing: with d=0 it is a level, and with d=1 it is a drift.
 
+    sigma_level : bool, default=False
+        Whether each variable's innovation standard deviation depends on
+        that variable's previous value on the modeled scale. Requires d=0,
+        D=0 and at least one autoregressive lag (p > 0 or P > 0). See Notes.
+
     **Pooling**
 
-    For all pooling arguments except innovation_df_pooling, the deprecated
-    value 'none' is accepted as an alias for 'unshared' and emits a
-    FutureWarning.
+    For all pooling arguments except innovation_df_pooling and
+    sigma_level_pooling, the deprecated value 'none' is accepted as an
+    alias for 'unshared' and emits a FutureWarning.
 
     theta_pooling : {'unshared', 'shared'}, default='unshared'
         How to share AR coefficients across batches.
@@ -386,6 +432,21 @@ class SARIX():
           (calendar_effect_sd near 0); check `num_divergences` after fitting.
           Needs more than one batch.
         Required when calendar_labels is given, must be None otherwise.
+
+    sigma_level_pooling : {'unshared', 'shared', 'partial'}, required if sigma_level
+        How to share the coefficients of the level-dependent innovation
+        standard deviation (sigma_level_coef, one per variable) across batches.
+        - 'unshared': Separate coefficients per batch/location
+        - 'shared': Single set of coefficients shared across all batches
+        - 'partial': Separate coefficients per batch/location, correlated
+          across batches through a learned common component. The share of
+          the prior variance common to all batches is sigma_level_rho.
+          Needs more than one batch.
+        See Notes for the priors. Required when sigma_level is True, must be
+        None otherwise. The deprecated alias 'none' is not accepted.
+        sigma_level_offset sets only the shape of the level effect, which one
+        batch's data identify poorly, so it is always shared across batches,
+        whatever the pooling.
 
     **Prior scales**
 
@@ -438,6 +499,16 @@ class SARIX():
         With input_power=0 the effects are shifts on the scale of xy, and
         this prior scale should be chosen on that scale.
 
+    sigma_level_prior_scale : float or array_like, optional
+        Scale of the normal prior on sigma_level_coef. May be a scalar or
+        have shape (n_x + 1,) for a separate scale per variable. If None
+        (the default), it is set from the data (see Notes). The resolved
+        value is stored in the `sigma_level_prior_scale` attribute.
+
+    sigma_level_offset_prior_scale : float, default=2.0
+        Scale of the normal prior on sigma_level_offset. Only used when
+        sigma_level is True. See Notes.
+
     **Innovation distribution**
 
     innovation_dist : {'normal', 't'}, default='normal'
@@ -465,9 +536,9 @@ class SARIX():
           sqrt(1 - innovation_df_rho) * innovation_df_decentered), where
           innovation_df_common (one value) and innovation_df_decentered (one
           per batch) are Normal(0, 1). The share of the prior variance common
-          to all batches, innovation_df_rho ~ Uniform(0, 1), is learned. In
-          the prior, rho = 0 gives the structure of 'unshared' and rho = 1
-          that of 'shared'. Needs more than one batch.
+          to all batches, innovation_df_rho ~ Uniform(0, 1), is learned. With
+          rho = 0 the batches' df are independent, as with 'unshared'; with
+          rho = 1 they are equal, as with 'shared'. Needs more than one batch.
         Required when innovation_dist='t', must be None otherwise. The samples
         hold innovation_df and innovation_df_excess = innovation_df - 2 (used
         for computation, as it keeps its precision when innovation_df is close
@@ -527,6 +598,11 @@ class SARIX():
         (columns of xy) with at least one non-zero label, which get calendar
         effects.
 
+    sigma_level_center : ndarray
+        Only set when sigma_level is True. The mean of each variable over the
+        time points of xy, on the modeled scale and before any calendar
+        adjustment, with shape batch_shape + (n_x + 1,).
+
     Notes
     -----
     **Fourier Seasonality:**
@@ -558,6 +634,68 @@ class SARIX():
     `predictions_modeled_scale` holds forecasts of the transformed,
     differenced series with the calendar effects removed; `predictions`
     includes them.
+
+    **Level-dependent innovation scale:**
+    With sigma_level=True, the innovation standard deviation of variable j
+    (target or covariate) at time t is
+
+        sigma_j * softplus(a_j + b_j * (w_j[t-1] - c_j)) / softplus(a_j),
+
+    where:
+    - w_j[t-1] is variable j at time t-1 on the modeled scale, with any calendar
+      effects divided out;
+    - c_j = sigma_level_center_j is the mean of variable j over the time
+      points of xy in its batch, on the modeled scale. It is computed from
+      the data before the calendar adjustment, so it is a constant rather
+      than depending on the sampled calendar effects;
+    - b_j = sigma_level_coef_j and a_j = sigma_level_offset_j.
+    At w_j[t-1] = c_j, the ratio of softplus terms is 1, so sigma_j is the
+    standard deviation at the center.
+    b_j is not constrained, but expect b_j > 0 when variability grows with the
+    level more than the transformation allows for. In multi-step forecasts,
+    w[t-1] is the previous simulated value, so rising forecasts widen faster.
+    d=0 and D=0 are required so that w[t-1] is a level. p > 0 or P > 0 is
+    required so that w[t-1] exists where the likelihood starts.
+
+    When a_j and a_j + b_j * (w_j[t-1] - c_j) are both well below 0, the
+    ratio is close to exp(b_j * (w_j[t-1] - c_j)). It grows at most linearly:
+    when a_j + b_j * (w_j[t-1] - c_j) is large, the standard deviation is
+    about k_j * (w_j[t-1] - L_j), with L_j = c_j - a_j / b_j and
+    k_j = sigma_j * b_j / softplus(a_j).
+
+    Priors, with s = sigma_level_prior_scale:
+    - sigma_level_coef ~ Normal(0, s) for each batch, under every pooling
+      option. With 'partial', sigma_level_coef = s * (sqrt(sigma_level_rho)
+      * sigma_level_common + sqrt(1 - sigma_level_rho) *
+      sigma_level_decentered), where sigma_level_common (one per variable)
+      and sigma_level_decentered (one per batch and variable) are
+      Normal(0, 1). The share of the prior variance common to all batches,
+      sigma_level_rho ~ Uniform(0, 1) per variable, is learned. With
+      rho = 0 the batches' coefficients are independent, as with
+      'unshared'; with rho = 1 they are equal, as with 'shared'.
+    - sigma_level_offset ~ Normal(0, sigma_level_offset_prior_scale). The
+      data say little about it when b is near 0.
+    By default, s = 1 / sd_j for variable j, where sd_j is the computed by
+    computing the variance of variable j on the modeled scalefor each batch,
+    averaging across batches, and then taking the square root. This gives one
+    value per variable, shared by all batches. If sd_j is 0, s = 1. The prior on
+    b_j * (w_j[t-1] - c_j) then does not depend on the units of w.
+    To see what this prior allows, take a coefficient one prior sd above 0
+    (b_j = s) and a previous value one sd_j above the center
+    (w_j[t-1] = c_j + sd_j). Then b_j * (w_j[t-1] - c_j) = 1, and the
+    innovation sd is sigma_j * softplus(a_j + 1) / softplus(a_j). That is
+    about 1.9 * sigma_j at a_j = 0, 1.4 * sigma_j at a_j = 2 and
+    2.5 * sigma_j at a_j = -2. Whatever a_j, it is less than e * sigma_j.
+
+    The samples hold 'sigma_level_coef' and 'sigma_level_offset', and with
+    'partial' also 'sigma_level_rho'. They also hold the standardized sites
+    used for sampling: 'sigma_level_coef_z' ('unshared', 'shared') or
+    'sigma_level_common' and 'sigma_level_decentered' ('partial').
+
+    The feedback from w[t-1] to the scale can make a few forecast paths
+    non-finite, or overflow when the transformation is undone. Forecasts are
+    not capped, so quantiles may be inf or NaN. Fitting and predict warn with
+    the number of such paths.
 
     **Prior on the degrees of freedom of t innovations:**
     The default prior, described under innovation_df_prior_scale, is a
@@ -617,12 +755,14 @@ class SARIX():
                  input_center=None,
                  fourier_K=0,
                  include_intercept=False,
+                 sigma_level=False,
                  # pooling
                  theta_pooling='unshared',
                  sigma_pooling='unshared',
                  fourier_pooling=None,
                  intercept_pooling=None,
                  calendar_pooling=None,
+                 sigma_level_pooling=None,
                  # prior scales
                  sigma_prior_scale=1.0,
                  theta_sd_prior_scale=1.0,
@@ -631,6 +771,8 @@ class SARIX():
                  intercept_mu_prior_scale=None,
                  calendar_effect_sd_prior_scale=1.0,
                  calendar_effect_mu_prior_scale=1.0,
+                 sigma_level_prior_scale=None,
+                 sigma_level_offset_prior_scale=2.0,
                  # innovation distribution
                  innovation_dist='normal',
                  innovation_df_pooling=None,
@@ -698,14 +840,37 @@ class SARIX():
         self.innovation_df_prior_scale = innovation_df_prior_scale
         if innovation_dist == 't':
             # the prior scale is only checked when it is used; arrays, NaN, inf and None are rejected
-            try:
-                valid = onp.ndim(innovation_df_prior_scale) == 0 and 0 < float(innovation_df_prior_scale) < onp.inf
-            except (TypeError, ValueError):
-                valid = False
-            if not valid:
+            if not _positive_scalar(innovation_df_prior_scale):
                 raise ValueError("innovation_df_prior_scale must be a positive, finite scalar")
             # location and scale of the Normal prior on log(df - 2)
             self.innovation_df_log_prior = _log_df_excess_moments(float(innovation_df_prior_scale))
+
+        # Validate level-dependent innovation scale parameters
+        if sigma_level and sigma_level_pooling is None:
+            raise ValueError("sigma_level_pooling must be specified when sigma_level is True")
+        if not sigma_level and sigma_level_pooling is not None:
+            raise ValueError("sigma_level_pooling should not be specified when sigma_level is False")
+        if sigma_level_pooling is not None:
+            # a new parameter: the deprecated 'none' alias is not accepted
+            sigma_level_pooling = _validate_pooling(sigma_level_pooling, 'sigma_level_pooling',
+                                                    PARTIAL_POOLING_OPTIONS, allow_none_alias=False)
+        if sigma_level and (d != 0 or D != 0):
+            raise ValueError("sigma_level requires d=0 and D=0")
+        if sigma_level and self.max_lag == 0:
+            raise ValueError("sigma_level requires at least one autoregressive lag (p > 0 or P > 0)")
+        # the prior scales are only checked when they are used; NaN, inf and None are rejected, and
+        # arrays too except for sigma_level_prior_scale
+        if sigma_level and sigma_level_prior_scale is not None:
+            sigma_level_prior_scale = _per_variable(sigma_level_prior_scale, 'sigma_level_prior_scale',
+                                                    xy.shape[-1])
+            if not _all_positive(sigma_level_prior_scale):
+                raise ValueError("sigma_level_prior_scale must be positive and finite")
+        if sigma_level and not _positive_scalar(sigma_level_offset_prior_scale):
+            raise ValueError("sigma_level_offset_prior_scale must be a positive, finite scalar")
+        self.sigma_level = bool(sigma_level)
+        self.sigma_level_offset_prior_scale = sigma_level_offset_prior_scale
+        self.sigma_level_pooling = sigma_level_pooling
+        self.sigma_level_prior_scale = sigma_level_prior_scale
 
         # Validate Fourier parameters
         if fourier_K > 0 and day_of_year is None:
@@ -732,7 +897,8 @@ class SARIX():
 
         # with a single batch, the common mean and the batch's deviation from it cannot be told apart
         for name, pooling in (('intercept_pooling', intercept_pooling), ('calendar_pooling', calendar_pooling),
-                              ('innovation_df_pooling', innovation_df_pooling)):
+                              ('innovation_df_pooling', innovation_df_pooling),
+                              ('sigma_level_pooling', sigma_level_pooling)):
             if pooling == 'partial' and int(onp.prod(batch_shape)) == 1:
                 raise ValueError(f"{name}='partial' needs more than one batch; with a single batch, "
                                  "use 'shared' or 'unshared'")
@@ -768,6 +934,8 @@ class SARIX():
 
         # one df for all batches ('shared'), or one per batch ('unshared' and 'partial')
         self.innovation_df_batch_shape = () if innovation_df_pooling == 'shared' else batch_shape
+        # likewise for the coefficients of the level-dependent innovation scale
+        self.sigma_level_batch_shape = () if sigma_level_pooling == 'shared' else batch_shape
 
         if intercept_pooling == 'shared':
             # no batches for intercept; will broadcast to share across all batches
@@ -892,6 +1060,13 @@ class SARIX():
         self.xy_transformed = self.xy
         self.xy = diff(self.xy, self.d, self.D, self.season_period, pad_na=False)
 
+        # center of the level-dependent innovation scale (d = D = 0, so xy is not differenced),
+        # and a data-based scale for the prior on its coefficients if not provided
+        if self.sigma_level:
+            self.sigma_level_center = onp.mean(self.xy_transformed, axis=-2)
+            if self.sigma_level_prior_scale is None:
+                self.sigma_level_prior_scale = self._default_sigma_level_prior_scale(self.xy_transformed)
+
         # set a data-based scale for the intercept_mu prior if not provided;
         # this uses the modeled scale, where the intercept is applied
         if self.intercept_pooling == 'partial' and self.intercept_mu_prior_scale is None:
@@ -940,6 +1115,17 @@ class SARIX():
         elif transform == "sqrt":
             self.predictions = onp.maximum(0.0, self.predictions)**2
 
+        if self.sigma_level:
+            # paths finite on the modeled scale can still overflow when the transformation is
+            # undone (exp with transform='log'); predict already warned about the others
+            bad = _non_finite_paths(self.predictions) & ~_non_finite_paths(self.predictions_modeled_scale)
+            if bad.any():
+                warnings.warn(f"{bad.sum()} of {bad.size} forecast paths (samples times batches) are finite on "
+                              f"the modeled scale but have non-finite values on the original scale, after the "
+                              f"transformation is undone, possibly from the feedback of the level-dependent "
+                              f"innovation scale (sigma_level); quantiles over them may be inf or NaN. Check the "
+                              f"fit (divergences, convergence) or use a shorter forecast_horizon")
+
 
     @staticmethod
     def _default_intercept_mu_prior_scale(xy):
@@ -961,6 +1147,29 @@ class SARIX():
         n_vars = xy.shape[-1]
         rms = onp.sqrt(onp.nanmean(onp.square(xy.reshape(-1, n_vars)), axis=0))
         return onp.where(rms > 0, 2.5 * rms, 1.0)
+
+
+    @staticmethod
+    def _default_sigma_level_prior_scale(xy):
+        """
+        Data-based scale for the prior on the level coefficients: for each
+        variable, 1 / within-batch sd of xy (on the modeled scale), that is
+        the square root of the mean over batches of each batch's variance
+        about its own mean.
+
+        Parameters
+        ----------
+        xy : ndarray
+            Data on the modeled scale, with shape batch_shape + (T, n_x + 1)
+
+        Returns
+        -------
+        ndarray of shape (n_x + 1,). Variables that are constant within each
+        batch get a scale of 1.0, since 1 / 0 is not a valid prior scale.
+        """
+        var = onp.var(xy, axis=-2).reshape(-1, xy.shape[-1])
+        sd = onp.sqrt(var.mean(axis=0))
+        return onp.where(sd > 0, 1.0 / onp.where(sd > 0, sd, 1.0), 1.0)
 
 
     def _calculate_fourier_features(self, day_of_year, K):
@@ -1391,6 +1600,17 @@ class SARIX():
         # with shape (batch_shape, T - self.max_lag, n_x + 1)
         step_innovations = xy[..., self.max_lag:, :] - step_means
 
+        # level-dependent innovation scale: one standard deviation per time point, from the
+        # previous value of the series (xy is not differenced, as d = D = 0). sigma becomes
+        # batch_shape + (T - max_lag, n_x + 1)
+        if self.sigma_level:
+            coef = self._sample_sigma_level_coef()
+            offset = numpyro.sample("sigma_level_offset",
+                                    dist.Normal(jnp.zeros(xy.shape[-1]), self.sigma_level_offset_prior_scale))
+            factor = self._sigma_level_factor(jnp.expand_dims(coef, -2), xy[..., self.max_lag - 1:-1, :],
+                                              jnp.expand_dims(self.sigma_level_center, -2), offset)
+            sigma = sigma * factor
+
         # sample innovations with chosen distribution, independently for each
         # variable; to_event(1) makes the variable axis the event dimension
         if self.innovation_dist == 'normal':
@@ -1449,6 +1669,40 @@ class SARIX():
         return df_excess
 
 
+    @staticmethod
+    def _sigma_level_factor(coef, level, center, offset):
+        """
+        Multiplier of the innovation standard deviation given the previous
+        value of the series: softplus(offset + coef * (level - center)) /
+        softplus(offset), computed on the log scale so that it stays finite
+        for very negative offsets. The arguments broadcast against each
+        other; offset has the shape of the last axis or broadcasts to the
+        others.
+        """
+        return jnp.exp(_log_softplus(offset + coef * (level - center)) - _log_softplus(offset))
+
+
+    def _sample_sigma_level_coef(self):
+        """
+        Sample the coefficients of the level-dependent innovation scale, with
+        shape sigma_level_batch_shape + (n_x + 1,). They are sampled in
+        standardized units (see the class Notes) and returned, and recorded
+        as a deterministic site, in coefficient units.
+        """
+        n_vars = self.n_x + 1
+        shape = self.sigma_level_batch_shape + (n_vars,)
+        scale = jnp.asarray(self.sigma_level_prior_scale)
+        if self.sigma_level_pooling == 'partial':
+            rho = numpyro.sample("sigma_level_rho", dist.Uniform(jnp.zeros(n_vars), 1.0))
+            common = numpyro.sample("sigma_level_common", dist.Normal(jnp.zeros(n_vars), 1.0))
+            decentered = numpyro.sample("sigma_level_decentered", dist.Normal(jnp.zeros(shape), 1.0))
+            z = jnp.sqrt(rho) * common + jnp.sqrt(1.0 - rho) * decentered
+            return numpyro.deterministic("sigma_level_coef", scale * z)
+        else:
+            z = numpyro.sample("sigma_level_coef_z", dist.Normal(jnp.zeros(shape), 1.0))
+            return numpyro.deterministic("sigma_level_coef", scale * z)
+
+
     def predict(self, rng_key):
         '''
         Predict future values of all signals based on a single sample of
@@ -1481,6 +1735,18 @@ class SARIX():
             sigma = sigma.reshape(sigma_sample_batch_shape + ones + (sigma.shape[-1],))
             target = sigma_sample_batch_shape + xy_batch_shape + (sigma.shape[-1],)
             sigma = jnp.broadcast_to(sigma, target)
+
+        if self.sigma_level:
+            sigma_level_coef = self.samples['sigma_level_coef']
+            if self.sigma_level_pooling == 'shared':
+                # (num_samples, n_x + 1) -> (num_samples,) + (1,) * len(xy_batch_shape) + (n_x + 1,),
+                # which broadcasts against the batches
+                ones = (1,) * len(xy_batch_shape)
+                sigma_level_coef = sigma_level_coef.reshape(
+                    sigma_level_coef.shape[:1] + ones + sigma_level_coef.shape[-1:])
+            # likewise for the offset, which is shared across batches under every pooling
+            offset = self.samples['sigma_level_offset']
+            sigma_level_offset = offset.reshape(offset.shape[:1] + (1,) * len(xy_batch_shape) + offset.shape[-1:])
 
         # batch_shape is (num_samples,) + xy_batch_shape. It is taken from sigma
         # rather than theta because theta is not sampled when there are no
@@ -1594,14 +1860,30 @@ class SARIX():
             else:
                 fourier_mean = 0
 
-            new_y_pred = ar_mean + intercept_mean + fourier_mean + jnp.expand_dims(innovations[h, ...], -2)
+            innovation = innovations[h, ...]
+            if self.sigma_level:
+                # scale by the level-dependent factor from the previous (observed or simulated)
+                # value; innovations are independent across variables, so this gives standard
+                # deviation sigma * factor for both normal and t innovations
+                innovation = innovation * self._sigma_level_factor(
+                    sigma_level_coef, recent_lags[..., -1, :], self.sigma_level_center, sigma_level_offset)
+            new_y_pred = ar_mean + intercept_mean + fourier_mean + jnp.expand_dims(innovation, -2)
             y_pred.append(new_y_pred)
             if self.max_lag > 0:
                 recent_lags = jnp.concatenate([recent_lags[..., 1:, :], new_y_pred],
                                               axis=-2)
 
-        y_pred = jnp.concatenate(y_pred, axis=-2)
-        return onp.asarray(y_pred)
+        y_pred = onp.asarray(jnp.concatenate(y_pred, axis=-2))
+        if self.sigma_level:
+            # the level feedback can make a few paths overflow; a path is one sample of one batch
+            bad = _non_finite_paths(y_pred)
+            if bad.any():
+                warnings.warn(f"{bad.sum()} of {bad.size} forecast paths (samples times batches) have "
+                              f"non-finite values on the modeled scale, possibly from the feedback of the "
+                              f"level-dependent innovation scale (sigma_level); quantiles over them may be inf "
+                              f"or NaN. Check the fit (divergences, convergence) or use a shorter "
+                              f"forecast_horizon")
+        return y_pred
 
 
     def plot(self, save_path = None):
